@@ -586,7 +586,10 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
     const { recovery, bootstrap: bootstrapTargets } = yield* runOrderedV2StartupPhases({
       importLegacyShells: runStartupPhase(
         "orchestration-v2.legacy-v1.import-shells",
-        legacyV1ThreadImporter.reconcileShells.pipe(
+        (legacyMigrationThreadCount === 0
+          ? legacyV1ThreadImporter.repairShells
+          : legacyV1ThreadImporter.reconcileShells
+        ).pipe(
           Effect.tap((summary) =>
             summary.importedThreadCount === 0
               ? Effect.void

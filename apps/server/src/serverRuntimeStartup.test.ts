@@ -114,6 +114,7 @@ it.effect.each([
       Layer.mock(DirectEndpoints.DirectEndpoints)({}),
       Layer.mock(LegacyV1ThreadImporter.LegacyV1ThreadImporter)({
         pendingThreadCount: Effect.succeed(0),
+        repairShells: Effect.succeed(imports),
         reconcileShells: Effect.succeed(imports),
         importPendingTranscripts: Effect.succeed(imports),
       }),
