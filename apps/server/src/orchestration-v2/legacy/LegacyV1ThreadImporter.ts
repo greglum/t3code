@@ -114,6 +114,7 @@ export class LegacyV1ThreadImportError extends Schema.TaggedError<LegacyV1Thread
 
 export interface LegacyV1ThreadImporterShape {
   readonly pendingThreadCount: Effect.Effect<number, LegacyV1ThreadImportError>;
+  readonly repairShells: Effect.Effect<LegacyV1ImportSummary, LegacyV1ThreadImportError>;
   readonly reconcileShells: Effect.Effect<LegacyV1ImportSummary, LegacyV1ThreadImportError>;
   readonly ensureTranscript: (
     threadId: ThreadId,
@@ -444,7 +445,19 @@ const make = Effect.gen(function* () {
     );
   });
 
-  const reconcileShellsBase = Effect.gen(function* () {
+  const missingShells = sql`
+    FROM projection_threads AS thread
+    WHERE NOT EXISTS (
+      SELECT 1
+      FROM orchestration_events AS event INDEXED BY orchestration_events_v2_created_threads_idx
+      WHERE event.application_event_version = 2
+        AND event.aggregate_kind = 'thread'
+        AND event.stream_id = thread.thread_id
+        AND event.event_type = 'thread.created'
+    )
+  `;
+
+  const repairShellsBase = Effect.gen(function* () {
     const now = yield* DateTime.now;
     const repairRows = yield* sql<LegacyRepairRow>`
       SELECT
@@ -552,6 +565,12 @@ const make = Effect.gen(function* () {
       });
       repairedThreadCount += 1;
     }
+    return { importedThreadCount: repairedThreadCount, importedMessageCount: 0 };
+  });
+
+  const reconcileShellsBase = Effect.gen(function* () {
+    const { importedThreadCount: repairedThreadCount } = yield* repairShellsBase;
+    const now = yield* DateTime.now;
     const rows = yield* sql<LegacyThreadRow>`
       SELECT
         thread.thread_id,
@@ -578,15 +597,7 @@ const make = Effect.gen(function* () {
         thread.branch_pull_request_json,
         thread.active_order_key,
         thread.deleted_at
-      FROM projection_threads AS thread
-      WHERE NOT EXISTS (
-        SELECT 1
-        FROM orchestration_events AS event INDEXED BY orchestration_events_v2_created_threads_idx
-        WHERE event.application_event_version = 2
-          AND event.aggregate_kind = 'thread'
-          AND event.stream_id = thread.thread_id
-          AND event.event_type = 'thread.created'
-      )
+      ${missingShells}
       ORDER BY thread.created_at ASC, thread.thread_id ASC
     `.pipe(NodeSqliteClient.readOnly);
     let importedThreadCount = repairedThreadCount;
@@ -661,23 +672,14 @@ const make = Effect.gen(function* () {
     return { importedThreadCount, importedMessageCount };
   });
 
-  const reconcileShells = reconcileShellsBase.pipe(
-    Effect.mapError((cause) => new LegacyV1ThreadImportError({ operation: "import", cause })),
-  );
+  const importError = (cause: unknown) =>
+    new LegacyV1ThreadImportError({ operation: "import", cause });
 
   const pendingThreadCount = sql<{ readonly count: number }>`
     SELECT COUNT(*) AS count
     FROM (
       SELECT thread.thread_id
-      FROM projection_threads AS thread
-      WHERE NOT EXISTS (
-        SELECT 1
-        FROM orchestration_events AS event INDEXED BY orchestration_events_v2_created_threads_idx
-        WHERE event.application_event_version = 2
-          AND event.aggregate_kind = 'thread'
-          AND event.stream_id = thread.thread_id
-          AND event.event_type = 'thread.created'
-      )
+      ${missingShells}
       UNION
       SELECT legacy_import.thread_id
       FROM orchestration_v2_legacy_imports AS legacy_import
@@ -828,7 +830,8 @@ const make = Effect.gen(function* () {
 
   return LegacyV1ThreadImporter.of({
     pendingThreadCount,
-    reconcileShells,
+    repairShells: repairShellsBase.pipe(Effect.mapError(importError)),
+    reconcileShells: reconcileShellsBase.pipe(Effect.mapError(importError)),
     ensureTranscript,
     importPendingTranscripts,
   });

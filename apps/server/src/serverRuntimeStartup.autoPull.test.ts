@@ -110,6 +110,7 @@ it.effect("parks automatic pull until activation without delaying command readin
       Layer.mock(DirectEndpoints.DirectEndpoints)({}),
       Layer.mock(LegacyV1ThreadImporter.LegacyV1ThreadImporter)({
         pendingThreadCount: Effect.succeed(0),
+        repairShells: Effect.succeed(importSummary),
         reconcileShells: Effect.succeed(importSummary),
         importPendingTranscripts: Effect.succeed(importSummary),
       }),
