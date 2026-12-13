@@ -937,11 +937,15 @@ export const layerWithOptions = (
         Effect.Effect<void>
       >();
 
-      // Queued events can persist tool calls after the release-time scan, so sweep once the last subscriber drains.
-      const shareAfterDrain = (afterDrain: Effect.Effect<void>, subscriberCount: number) => {
-        let remaining = subscriberCount;
-        return Effect.suspend(() => (--remaining === 0 ? afterDrain : Effect.void));
-      };
+      // A subscriber can close as soon as it leaves the map. Install every callback before yielding.
+      const takeDrainingSubscribers = (entry: LiveSessionEntry, afterDrain: Effect.Effect<void>) =>
+        Ref.modify(entry.eventSubscribers, (subscribers) => {
+          let remaining = subscribers.size;
+          const cleanup = Effect.suspend(() => (--remaining === 0 ? afterDrain : Effect.void));
+          for (const { queue } of subscribers.values())
+            subscriberReleaseCleanup.set(queue, cleanup);
+          return [subscribers, new Map()] as const;
+        });
 
       // The pump sees every text chunk. Reject unrelated snapshots before waking other runs.
       const publishToSubscribers = Effect.fnUntraced(function* (
@@ -968,17 +972,14 @@ export const layerWithOptions = (
           ...(detachedThreadId === undefined ? {} : { detachedThreadId }),
           cause: detail,
         });
-        const subscribers = yield* Ref.getAndSet(entry.eventSubscribers, new Map());
-        const cleanup = shareAfterDrain(afterDrain, subscribers.size);
+        const subscribers = yield* takeDrainingSubscribers(entry, afterDrain);
         yield* Effect.forEach(
           subscribers.values(),
-          ({ queue }) => {
-            subscriberReleaseCleanup.set(queue, cleanup);
-            return Queue.offer(queue, {
+          ({ queue }) =>
+            Queue.offer(queue, {
               type: "failure",
               cause: cause ?? Cause.fail(error),
-            });
-          },
+            }),
           { discard: true },
         );
       });
@@ -1003,16 +1004,10 @@ export const layerWithOptions = (
         entry: LiveSessionEntry,
         afterDrain: Effect.Effect<void>,
       ) {
-        const subscribers = yield* Ref.getAndSet(entry.eventSubscribers, new Map());
-        const cleanup = shareAfterDrain(afterDrain, subscribers.size);
-        yield* Effect.forEach(
-          subscribers.values(),
-          ({ queue }) => {
-            subscriberReleaseCleanup.set(queue, cleanup);
-            return Queue.end(queue);
-          },
-          { discard: true },
-        );
+        const subscribers = yield* takeDrainingSubscribers(entry, afterDrain);
+        yield* Effect.forEach(subscribers.values(), ({ queue }) => Queue.end(queue), {
+          discard: true,
+        });
       });
 
       const cancelIdleFiber = (fiber: Fiber.Fiber<void, never> | null) =>
