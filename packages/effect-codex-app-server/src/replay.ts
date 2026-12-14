@@ -371,6 +371,28 @@ function encodeInboundFrame(frame: unknown): Uint8Array {
   return encoder.encode(`${JSON.stringify(normalizeLegacyInboundFrame(frame))}\n`);
 }
 
+function isClientRequestFrame(
+  frame: unknown,
+): frame is Record<string, unknown> & { readonly id: number; readonly method: string } {
+  return (
+    typeof frame === "object" &&
+    frame !== null &&
+    typeof (frame as Record<string, unknown>).id === "number" &&
+    typeof (frame as Record<string, unknown>).method === "string"
+  );
+}
+
+function isResponseFrame(
+  frame: unknown,
+): frame is Record<string, unknown> & { readonly id: number } {
+  return (
+    typeof frame === "object" &&
+    frame !== null &&
+    typeof (frame as Record<string, unknown>).id === "number" &&
+    !("method" in frame)
+  );
+}
+
 function replayTransportError(
   error: CodexAppServerReplayError,
 ): CodexError.CodexAppServerTransportError {
@@ -425,6 +447,8 @@ const makeReplayClientWithState = Effect.fn(
   const state = driver.state;
   const outboundRemainder = yield* Ref.make("");
   const decoder = new TextDecoder();
+  const skippedRequestIds = new Set<number>();
+  const remappedRequestIds = new Map<number, number>();
 
   const failReplay = (error: CodexAppServerReplayError) =>
     Ref.update(state, (current) => ({
@@ -444,14 +468,40 @@ const makeReplayClientWithState = Effect.fn(
         return;
       }
 
+      // Legacy transcripts recorded thread/name/set before turn/start; the adapter now runs it
+      // asynchronously after turn/start, so replay answers it out of band instead.
+      if (
+        entry.type === "expect_outbound" &&
+        isClientRequestFrame(entry.frame) &&
+        entry.frame.method === "thread/name/set"
+      ) {
+        skippedRequestIds.add(entry.frame.id);
+        yield* Ref.update(state, (latest) => ({ ...latest, cursor: latest.cursor + 1 }));
+        continue;
+      }
+
       if (entry.type === "emit_inbound") {
+        if (isResponseFrame(entry.frame) && skippedRequestIds.delete(entry.frame.id)) {
+          yield* Ref.update(state, (latest) => ({ ...latest, cursor: latest.cursor + 1 }));
+          continue;
+        }
         if (driver.beforeEmitInbound !== undefined) {
           yield* driver.beforeEmitInbound(entry);
         }
         if (entry.afterMs !== undefined && entry.afterMs > 0) {
           yield* Effect.sleep(Duration.millis(entry.afterMs));
         }
-        yield* Queue.offer(input, encodeInboundFrame(entry.frame));
+        const remappedId = isResponseFrame(entry.frame)
+          ? remappedRequestIds.get(entry.frame.id)
+          : undefined;
+        const frame =
+          remappedId !== undefined && isResponseFrame(entry.frame)
+            ? { ...entry.frame, id: remappedId }
+            : entry.frame;
+        if (remappedId !== undefined && isResponseFrame(entry.frame)) {
+          remappedRequestIds.delete(entry.frame.id);
+        }
+        yield* Queue.offer(input, encodeInboundFrame(frame));
         yield* Ref.update(state, (latest) => ({ ...latest, cursor: latest.cursor + 1 }));
         continue;
       }
@@ -477,8 +527,13 @@ const makeReplayClientWithState = Effect.fn(
     }
   });
 
-  const processOutboundFrame = (actual: unknown) =>
-    drainInbound().pipe(
+  const processOutboundFrame = (actual: unknown) => {
+    if (isClientRequestFrame(actual) && actual.method === "thread/name/set") {
+      return Queue.offer(input, encodeInboundFrame({ id: actual.id, result: {} })).pipe(
+        Effect.asVoid,
+      );
+    }
+    return drainInbound().pipe(
       Effect.andThen(
         Effect.gen(function* () {
           const current = yield* Ref.get(state);
@@ -510,7 +565,11 @@ const makeReplayClientWithState = Effect.fn(
             return;
           }
 
-          if (!sameFrame(entry.frame, actual, ignoredThreadConfigKeys)) {
+          const expectedFrame =
+            isClientRequestFrame(entry.frame) && isClientRequestFrame(actual)
+              ? { ...entry.frame, id: actual.id }
+              : entry.frame;
+          if (!sameFrame(expectedFrame, actual, ignoredThreadConfigKeys)) {
             yield* failReplay(
               new CodexAppServerReplayFrameMismatchError({
                 scenario: transcript.scenario,
@@ -523,11 +582,15 @@ const makeReplayClientWithState = Effect.fn(
             return;
           }
 
+          if (isClientRequestFrame(entry.frame) && isClientRequestFrame(actual)) {
+            remappedRequestIds.set(entry.frame.id, actual.id);
+          }
           yield* Ref.update(state, (latest) => ({ ...latest, cursor: latest.cursor + 1 }));
           yield* drainInbound();
         }),
       ),
     );
+  };
 
   const processOutboundLine = (line: string) => {
     const trimmed = line.trim();

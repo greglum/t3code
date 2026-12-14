@@ -4,6 +4,7 @@ import {
   type CodexSteerState,
   type CodexSteerUpdate,
 } from "./CodexSteerReceipts.ts";
+import { makeCodexThreadNameSync } from "./CodexThreadNameSync.ts";
 import { pipe } from "effect/Function";
 import * as DocumentText from "../../provider/DocumentText.ts";
 import { brokenRuntimeError } from "../../provider/providerCompatibility.ts";
@@ -2756,17 +2757,10 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
         >();
         // `codex resume` and the Codex app list the native name. A failed rename, including on a
         // Codex without thread/name/set, is forgotten so the next turn sends it again.
-        const appliedThreadNames = new Map<string, string>();
-        const applyThreadName = Effect.fn("CodexAdapter.applyThreadName")(function* (
-          threadId: string,
-          name: string,
-        ) {
-          if (appliedThreadNames.get(threadId) === name) return;
-          const renamed = yield* client
-            .request("thread/name/set", { threadId, name })
-            .pipe(Effect.timeout("10 seconds"), Effect.isSuccess);
-          if (renamed) appliedThreadNames.set(threadId, name);
-          else appliedThreadNames.delete(threadId);
+        const threadNames = makeCodexThreadNameSync({
+          scope,
+          isRetired: () => retired,
+          rename: (threadId, name) => client.request("thread/name/set", { threadId, name }),
         });
         /** Bind answers to the request's approval set so mode changes invalidate late answers. */
         const endSessionApprovalsOnModeChange = (context: ActiveCodexTurnContext) => {
@@ -9053,8 +9047,9 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           goalActivations.set(threadId, activation);
           yield* Effect.gen(function* () {
             const goalBeforeStart = goalsByNativeThread.get(threadId);
-            yield* applyThreadName(threadId, turnInput.appThread.title);
+            const titleVersion = threadNames.version(threadId);
             yield* startNativeTurn(turnInput, yield* codexInput);
+            yield* threadNames.schedule(threadId, turnInput.appThread.title, titleVersion);
             if (activation.stopped) return;
             // A blocked update can land while the first turn starts; do not force active.
             // A goal already blocked before `/goal resume` is the one the user asked to reactivate.
@@ -9797,9 +9792,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 );
               }
               // Not in startNativeTurn: a retry would replay its captured, possibly stale title.
-              if (nativeThreadId != null) {
-                yield* applyThreadName(nativeThreadId, turnInput.appThread.title);
-              }
+              const titleVersion = nativeThreadId == null ? 0 : threadNames.version(nativeThreadId);
               yield* startNativeTurn(
                 turnInput,
                 !continuation
@@ -9807,6 +9800,13 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                   : [],
                 continuesRestartGoal,
               );
+              if (nativeThreadId != null) {
+                yield* threadNames.schedule(
+                  nativeThreadId,
+                  turnInput.appThread.title,
+                  titleVersion,
+                );
+              }
             }).pipe(
               // Kept until the turn starts: Codex can report the turn it started on load until then.
               Effect.tap(() =>
@@ -9931,7 +9931,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             title,
           }) {
             const nativeThreadId = providerThread.nativeThreadRef?.nativeId;
-            if (nativeThreadId != null) yield* applyThreadName(nativeThreadId, title);
+            if (nativeThreadId != null) yield* threadNames.apply(nativeThreadId, title);
           }),
           applyModelSelection: Effect.fn("CodexAdapter.applyModelSelection")(function* ({
             providerThread,
