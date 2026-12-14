@@ -75,6 +75,7 @@ const WINDOWS: Record<
   "5h": { kind: "session", label: "Session", mins: 5 * 60 },
   weekly: { kind: "weekly", label: "Weekly", mins: 7 * 24 * 60 },
 };
+const EFFORTS = new Set(["minimal", "low", "medium", "high", "xhigh", "max"]);
 
 /** Maps `agy usage --json` output; groups such as Gemini and Claude/GPT are metered apart. */
 function antigravityUsageOutputToLimits(
@@ -92,6 +93,8 @@ function antigravityUsageOutputToLimits(
   const windows: ServerProviderUsageWindow[] = [];
   for (const group of decoded.value.command.data.groups) {
     const name = group.name?.trim().replace(/^(gemini|claude and gpt)\s+models$/i, "$1");
+    const entries = [];
+    const ids = new Set((group.buckets ?? []).map((b) => b.id.toLowerCase()));
     for (const bucket of group.buckets ?? []) {
       const fraction = bucket.remaining_fraction;
       if (fraction === undefined || !Number.isFinite(fraction)) continue;
@@ -109,7 +112,7 @@ function antigravityUsageOutputToLimits(
         Option.isSome(reset) && DateTime.toEpochMillis(reset.value) > 0
           ? DateTime.formatIso(reset.value)
           : undefined;
-      windows.push({
+      const entry: ServerProviderUsageWindow = {
         id: bucket.id,
         kind: window?.kind ?? "other",
         label:
@@ -119,7 +122,25 @@ function antigravityUsageOutputToLimits(
         usedPercent: clampPercent((1 - fraction) * 100),
         ...(resetsAt ? { resetsAt } : {}),
         ...(window ? { windowDurationMins: window.mins } : {}),
-      });
+      };
+      const dash = bucket.id.lastIndexOf("-");
+      const effort = dash > 0 ? bucket.id.slice(dash + 1).toLowerCase() : "";
+      const base = !bucket.window?.trim() && EFFORTS.has(effort) ? bucket.id.slice(0, dash) : "";
+      const suffixes = [`(${effort})`, ` - ${effort}`, `-${effort}`, ` ${effort}`];
+      const end = suffixes.find((s) => entry.label.toLowerCase().endsWith(s));
+      const label = end ? entry.label.slice(0, -end.length).trim() : entry.label;
+      const key = `${entry.usedPercent}\0${resetsAt ?? ""}\0${label.toLowerCase()}`;
+      entries.push({ entry, base: ids.has(base.toLowerCase()) ? "" : base, effort, label, key });
+    }
+    for (const items of Map.groupBy(entries, (e, i) => e.base.toLowerCase() || i).values()) {
+      const [first] = items;
+      if (
+        first &&
+        items.some((x) => x.effort !== first.effort) &&
+        items.every((x) => x.key === first.key)
+      )
+        windows.push({ ...first.entry, id: first.base, label: first.label });
+      else windows.push(...items.map((x) => x.entry));
     }
   }
   return windows.length > 0
