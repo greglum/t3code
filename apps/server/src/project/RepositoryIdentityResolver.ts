@@ -300,7 +300,7 @@ const resolveRepositoryIdentityCacheKey = Effect.fn("RepositoryIdentityResolver.
       .run({
         command: "git",
         args: ["-C", cwd, "rev-parse", "--show-toplevel"],
-        env,
+        env: { ...env, LC_ALL: "C" },
         timeoutBehavior: "timedOutResult",
       })
       .pipe(Effect.option);
@@ -363,7 +363,8 @@ const resolveRepositoryIdentityCacheKey = Effect.fn("RepositoryIdentityResolver.
         : new Unresolved({});
     }
     // A parent folder that becomes a repository leaves this stamp as is until the long TTL ends.
-    return new Unresolved({ stamp: sawGitEntry ? undefined : dirStamp });
+    const notRepo = topLevelResult.value.stderr.startsWith("fatal: not a git repository (");
+    return new Unresolved({ stamp: !sawGitEntry && notRepo ? dirStamp : undefined });
   },
 );
 
@@ -403,7 +404,9 @@ const resolveRepositoryIdentityFromCacheKey = Effect.fn(
     parseConfiguredRemoteUrls(resolved),
   );
   const remote = pickPrimaryRemote(remotes, resolved);
-  const configRead = configResult._tag === "Some" && !configResult.value.timedOut;
+  const configRead =
+    configResult._tag === "Some" &&
+    (configResult.value.code === 0 || configResult.value.code === 1);
   if (!remote) return new Unresolved({ stamp: configRead ? configStamp : undefined });
   const originUrl = remotes.get("origin");
   const keyUrl = yield* sshResolvedRemoteUrl(remote.remoteUrl);
