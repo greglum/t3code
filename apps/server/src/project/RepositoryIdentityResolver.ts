@@ -271,11 +271,16 @@ const gitEnv = (platform: NodeJS.Platform): NodeJS.ProcessEnv => ({
   ...explicitBareRepositoryEnv(process.env, platform),
 });
 
-// `git init` and `git remote add` change these stamps; a failed stat leaves no stamp.
+// Git replaces config files atomically, sometimes within one filesystem clock tick.
 const statStamp = (fileSystem: FileSystem.FileSystem, target: string) =>
   fileSystem.stat(target).pipe(
-    Effect.map(({ type, mtime, size }) =>
-      Option.getOrUndefined(Option.map(mtime, (date) => `${type}:${date.getTime()}:${size}`)),
+    Effect.map(({ type, mtime, size, ino }) =>
+      Option.getOrUndefined(
+        Option.map(
+          mtime,
+          (date) => `${type}:${date.getTime()}:${size}:${Option.getOrUndefined(ino)}`,
+        ),
+      ),
     ),
     Effect.catchReason("PlatformError", "NotFound", () => Effect.succeed("missing")),
     Effect.orElseSucceed(() => undefined),
@@ -363,7 +368,9 @@ const resolveRepositoryIdentityCacheKey = Effect.fn("RepositoryIdentityResolver.
         : new Unresolved({});
     }
     // A parent folder that becomes a repository leaves this stamp as is until the long TTL ends.
-    const notRepo = topLevelResult.value.stderr.startsWith("fatal: not a git repository (");
+    const notRepo =
+      topLevelResult.value.code === 128 &&
+      topLevelResult.value.stderr.startsWith("fatal: not a git repository (");
     return new Unresolved({ stamp: !sawGitEntry && notRepo ? dirStamp : undefined });
   },
 );
@@ -483,10 +490,22 @@ export const make = Effect.fn("RepositoryIdentityResolver.make")(function* (
     return yield* Cache.get(cache, key);
   });
 
+  const rootStamp = Effect.fnUntraced(function* (cwd: string) {
+    const stamp = yield* statStamp(fileSystem, cwd);
+    if (!stamp?.startsWith("Directory:")) return stamp;
+    // git init can leave directory size and mtime unchanged, including for bare repositories.
+    for (const entry of [".git", "HEAD"]) {
+      if (yield* fileSystem.exists(path.join(cwd, entry)).pipe(Effect.orElseSucceed(() => true))) {
+        return undefined;
+      }
+    }
+    return stamp;
+  });
+
   const resolve: RepositoryIdentityResolver["Service"]["resolve"] = Effect.fnUntraced(
     function* (cwd, options) {
       if (options?.refresh) yield* Cache.invalidate(repositoryRootCache, cwd);
-      const cacheKey = yield* getCurrent(repositoryRootCache, cwd, statStamp(fileSystem, cwd));
+      const cacheKey = yield* getCurrent(repositoryRootCache, cwd, rootStamp(cwd));
       if (cacheKey instanceof Unresolved) return null;
       if (options?.refresh) yield* Cache.invalidate(repositoryIdentityCache, cacheKey);
       const identity = yield* getCurrent(repositoryIdentityCache, cacheKey, configStamp(cacheKey));

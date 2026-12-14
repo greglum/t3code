@@ -177,8 +177,15 @@ it.layer(NodeServices.layer)("RepositoryIdentityResolverLive", (it) => {
         const runs: Array<ReadonlyArray<string>> = [];
         const nested = path.join(gitDir, "nested");
         yield* fileSystem.makeDirectory(nested);
+        // A coarse filesystem can report identical directory metadata across git init.
+        const beforeInit = yield* fileSystem.stat(nonGitDir);
         let failNextProbe = true;
         const resolver = yield* RepositoryIdentityResolver.make().pipe(
+          Effect.provideService(FileSystem.FileSystem, {
+            ...fileSystem,
+            stat: (target) =>
+              target === nonGitDir ? Effect.succeed(beforeInit) : fileSystem.stat(target),
+          }),
           Effect.provideService(ProcessRunner.ProcessRunner, {
             run: (input) =>
               Effect.suspend(() => {
