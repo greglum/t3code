@@ -5,6 +5,7 @@ import { expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import * as TestClock from "effect/testing/TestClock";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as ProcessRunner from "../processRunner.ts";
@@ -158,7 +159,7 @@ it.layer(NodeServices.layer)("RepositoryIdentityResolverLive", (it) => {
   );
 
   it.effect(
-    "returns null for non-git, missing and no-remote folders, probing only what can exist",
+    "returns null for non-git, missing and no-remote folders, and keeps it until git changes them",
     () =>
       Effect.gen(function* () {
         const fileSystem = yield* FileSystem.FileSystem;
@@ -193,6 +194,20 @@ it.layer(NodeServices.layer)("RepositoryIdentityResolverLive", (it) => {
         expect(bareProbes()).toEqual([]);
 
         expect(yield* resolver.resolve(gitDir)).toBeNull();
+
+        // Minute-by-minute sweeps reuse unchanged null results past the short negative TTL.
+        const runCount = runs.length;
+        yield* TestClock.adjust("2 minutes");
+        expect(yield* resolver.resolve(path.join(nonGitDir, "deleted"))).toBeNull();
+        expect(yield* resolver.resolve(nonGitDir)).toBeNull();
+        expect(yield* resolver.resolve(gitDir)).toBeNull();
+        expect(runs.length).toBe(runCount);
+
+        yield* git(gitDir, ["remote", "add", "origin", "git@github.com:T3Tools/t3code.git"]);
+        yield* git(nonGitDir, ["init"]);
+        yield* git(nonGitDir, ["remote", "add", "origin", "git@github.com:T3Tools/other.git"]);
+        expect((yield* resolver.resolve(gitDir))?.canonicalKey).toBe("github.com/t3tools/t3code");
+        expect((yield* resolver.resolve(nonGitDir))?.canonicalKey).toBe("github.com/t3tools/other");
       }).pipe(Effect.provide(ProcessRunner.layer)),
   );
 
