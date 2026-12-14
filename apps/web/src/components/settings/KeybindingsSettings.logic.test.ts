@@ -8,9 +8,11 @@ import { resolveShortcutCommand } from "../../keybindings";
 import { type MessageResolver } from "../../i18n/messages";
 
 import {
+  buildKeybindingCommandOptions,
   buildKeybindingRows,
   buildWhenVariableOptions,
   filterKeybindingRows,
+  filterUnboundCommands,
   keybindingConflictLabels,
   keybindingFromKeyboardEvent,
   parseWhenExpressionDraft,
@@ -49,6 +51,20 @@ describe("KeybindingsSettings.logic", () => {
         filterKeybindingRows(rows, query, french, "Linux x86_64").map((row) => row.command),
       ).toEqual(["chat.new"]);
     }
+  });
+
+  it("finds commands with no binding while searching", () => {
+    const search = (
+      config: Parameters<typeof compileResolvedKeybindingsConfig>[0],
+      query: string,
+    ) => {
+      const keybindings = compileResolvedKeybindingsConfig(config);
+      const rows = buildKeybindingRows(keybindings, "Linux x86_64");
+      return filterUnboundCommands(buildKeybindingCommandOptions(keybindings), rows, query);
+    };
+    expect(search([], "cite selection")).toEqual(["chat.citeSelection"]);
+    expect(search([], " ")).toEqual([]);
+    expect(search([{ command: "chat.citeSelection", key: "mod+i" }], "cite selection")).toEqual([]);
   });
 
   it("captures platform-specific mod shortcuts", () => {
