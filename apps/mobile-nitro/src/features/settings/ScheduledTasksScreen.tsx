@@ -48,7 +48,7 @@ import { useNavigation, useRoute } from "nitro-ui-navigation";
 import type { StackNavigationProp } from "nitro-ui-navigation";
 import { Text, TextInput, View } from "nitro-ui-renderer";
 
-import { type MessageResolver, useLocale, useMessages } from "../../i18n/messages.ts";
+import { type MessageResolver, useFormattingLocale, useMessages } from "../../i18n/messages.ts";
 import type { SettingsRoutes } from "../../routes.ts";
 import { appAtomRegistry } from "../../state/registry.ts";
 import { environmentSession, serverEnvironment, useEnvironmentScope } from "../../state/server.ts";
@@ -147,14 +147,14 @@ function taskSummary(
   if (!task.enabled) return resolve(msg`${{ schedule }} · Paused`);
   return task.nextRunAt
     ? resolve(
-        msg`${{ schedule }} · ${{ nextRun: formatNextScheduledTaskRun(task.nextRunAt, now, resolve) }}`,
+        msg`${{ schedule }} · ${{ nextRun: formatNextScheduledTaskRun(task.nextRunAt, now, resolve, locale) }}`,
       )
     : schedule;
 }
 
 function EnvironmentTasks(props: { readonly target: SettingsTarget; readonly now: number }) {
   const m = useMessages();
-  const locale = useLocale();
+  const locale = useFormattingLocale();
   const theme = useTheme();
   const navigation = useNavigation<Navigation>();
   const environmentId = props.target.environmentId;
@@ -423,7 +423,7 @@ function ScheduledTaskEditor(props: {
   readonly task: ScheduledTask | null;
 }) {
   const m = useMessages();
-  const locale = useLocale();
+  const locale = useFormattingLocale();
   const theme = useTheme();
   const navigation = useNavigation<Navigation>();
   const targets = useAtomValue(settingsTargetsAtom);
@@ -1137,7 +1137,7 @@ function ScheduledTaskEditor(props: {
             value={
               Number.isNaN(runAt.getTime())
                 ? ""
-                : `${formatRunAtDate(runAt)}, ${formatRunAtTime(runAt)}`
+                : `${formatRunAtDate(runAt, locale)}, ${formatRunAtTime(runAt, locale)}`
             }
             chevron="right"
             disabled={disabled}
