@@ -255,6 +255,83 @@ describe("Antigravity usage limits", () => {
       }).pipe(Effect.scoped),
     );
 
+    it.effect(
+      "collapses effort variants in a group only when remaining fraction and reset time match",
+      () =>
+        Effect.gen(function* () {
+          if (yield* HostProcess.isWindows) return;
+          const payload = {
+            status: "SUCCESS",
+            command: {
+              name: "usage",
+              data: {
+                groups: [
+                  {
+                    name: "All Models",
+                    buckets: [
+                      { id: "gemini-a-high", name: "Gemini A (High)", remaining_fraction: 0.75 },
+                      { id: "gemini-a-low", name: "Gemini A (Low)", remaining_fraction: 0.75 },
+                      { id: "gemini-b-high", name: "Gemini B (High)", remaining_fraction: 0.5 },
+                      { id: "gemini-b-low", name: "Gemini B (Low)", remaining_fraction: 1 },
+                      {
+                        id: "gemini-c-high",
+                        name: "Gemini C (High)",
+                        remaining_fraction: 0.75,
+                        reset_time: "2026-12-08T06:00:00Z",
+                      },
+                      {
+                        id: "gemini-c-low",
+                        name: "Gemini C (Low)",
+                        remaining_fraction: 0.75,
+                        reset_time: "2026-12-08T07:00:00Z",
+                      },
+                    ],
+                  },
+                ],
+              },
+            },
+          };
+          const usage = yield* probeWith({
+            script: `printf '%s' ${shellQuote(JSON.stringify(payload))}`,
+          });
+          const limits = yield* usage.probe;
+          expect(limits.windows).toEqual([
+            {
+              id: "gemini-a",
+              kind: "other",
+              label: "All Models Gemini A",
+              usedPercent: 25,
+            },
+            {
+              id: "gemini-b-high",
+              kind: "other",
+              label: "All Models Gemini B (High)",
+              usedPercent: 50,
+            },
+            {
+              id: "gemini-b-low",
+              kind: "other",
+              label: "All Models Gemini B (Low)",
+              usedPercent: 0,
+            },
+            {
+              id: "gemini-c-high",
+              kind: "other",
+              label: "All Models Gemini C (High)",
+              usedPercent: 25,
+              resetsAt: "2026-12-08T06:00:00.000Z",
+            },
+            {
+              id: "gemini-c-low",
+              kind: "other",
+              label: "All Models Gemini C (Low)",
+              usedPercent: 25,
+              resetsAt: "2026-12-08T07:00:00.000Z",
+            },
+          ]);
+        }).pipe(Effect.scoped),
+    );
+
     it.effect.each([
       {
         name: "a runtime older than 1.5.22",
