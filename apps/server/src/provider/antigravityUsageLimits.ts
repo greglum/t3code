@@ -76,6 +76,62 @@ const WINDOWS: Record<
   weekly: { kind: "weekly", label: "Weekly", mins: 7 * 24 * 60 },
 };
 
+const EFFORT_ID_RE = /^(.+)-(minimal|low|medium|high|xhigh|max)$/i;
+
+function collapseEffortBuckets(buckets: readonly (typeof UsageBucket.Type)[]) {
+  const items = buckets.flatMap((bucket) => {
+    const fraction = bucket.remaining_fraction;
+    if (fraction === undefined || !Number.isFinite(fraction)) return [];
+    const reset = DateTime.make(bucket.reset_time ?? "");
+    // An untouched bucket reports the Unix epoch: its window has not started.
+    const resetsAt =
+      Option.isSome(reset) && DateTime.toEpochMillis(reset.value) > 0
+        ? DateTime.formatIso(reset.value)
+        : undefined;
+    const [, baseId, rawEffort] = bucket.id.match(EFFORT_ID_RE) ?? [];
+    const effort = rawEffort?.toLowerCase();
+    const strip = effort && new RegExp(`\\s*(?:\\(${effort}\\)|-\\s*${effort}|\\b${effort})$`, "i");
+    const baseName = strip ? bucket.name?.trim().replace(strip, "").trim() || undefined : undefined;
+    const variant =
+      baseId && effort ? { baseId, baseKey: baseId.toLowerCase(), effort, baseName } : undefined;
+    return [{ bucket, fraction, resetsAt, variant }];
+  });
+  const ids = new Set(items.map((item) => item.bucket.id.toLowerCase()));
+  const byBase = new Map<string, typeof items>();
+  for (const item of items) {
+    if (item.variant) {
+      byBase.set(item.variant.baseKey, [...(byBase.get(item.variant.baseKey) ?? []), item]);
+    }
+  }
+  const emitted = new Set<string>();
+  return items.flatMap(({ bucket, fraction, resetsAt, variant }) => {
+    if (variant && emitted.has(variant.baseKey)) return [];
+    const group = variant && !ids.has(variant.baseKey) ? byBase.get(variant.baseKey) : undefined;
+    const first = group?.[0];
+    const nameKey = first?.variant?.baseName?.toLowerCase() ?? "";
+    const canCollapse =
+      first !== undefined &&
+      group !== undefined &&
+      new Set(group.map((entry) => entry.variant?.effort)).size >= 2 &&
+      group.every(
+        (entry) =>
+          !entry.bucket.window?.trim() &&
+          entry.fraction === first.fraction &&
+          entry.resetsAt === first.resetsAt &&
+          (entry.variant?.baseName?.toLowerCase() ?? "") === nameKey,
+      );
+    if (!variant || !canCollapse) return [{ bucket, fraction, resetsAt }];
+    emitted.add(variant.baseKey);
+    const { name: _name, ...rest } = bucket;
+    const next = {
+      ...rest,
+      id: variant.baseId,
+      ...(variant.baseName ? { name: variant.baseName } : {}),
+    };
+    return [{ bucket: next, fraction, resetsAt }];
+  });
+}
+
 /** Maps `agy usage --json` output; groups such as Gemini and Claude/GPT are metered apart. */
 function antigravityUsageOutputToLimits(
   stdout: string,
@@ -92,9 +148,7 @@ function antigravityUsageOutputToLimits(
   const windows: ServerProviderUsageWindow[] = [];
   for (const group of decoded.value.command.data.groups) {
     const name = group.name?.trim().replace(/^(gemini|claude and gpt)\s+models$/i, "$1");
-    for (const bucket of group.buckets ?? []) {
-      const fraction = bucket.remaining_fraction;
-      if (fraction === undefined || !Number.isFinite(fraction)) continue;
+    for (const { bucket, fraction, resetsAt } of collapseEffortBuckets(group.buckets ?? [])) {
       const window = WINDOWS[bucket.window ?? ""];
       const family =
         name ||
@@ -103,12 +157,6 @@ function antigravityUsageOutputToLimits(
           : bucket.id.startsWith("3p-")
             ? "Claude and GPT"
             : "Antigravity");
-      const reset = DateTime.make(bucket.reset_time ?? "");
-      // An untouched bucket reports the Unix epoch: its window has not started.
-      const resetsAt =
-        Option.isSome(reset) && DateTime.toEpochMillis(reset.value) > 0
-          ? DateTime.formatIso(reset.value)
-          : undefined;
       windows.push({
         id: bucket.id,
         kind: window?.kind ?? "other",
