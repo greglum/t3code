@@ -2026,9 +2026,15 @@ const threadWorktreePathsIncludeArchivedOnRequest = Effect.gen(function* () {
     payload: { ...deleted, deletedAt: now },
   });
 
-  assert.deepEqual(yield* store.getThreadWorktreePaths(), [
+  const trace = traceSqlStatements();
+  assert.deepEqual(yield* store.getThreadWorktreePaths().pipe(Effect.withTracer(trace.tracer)), [
     { threadId: ThreadId.make("thread:active"), worktreePath: "/worktrees/active" },
   ]);
+  // Branch switches run this; a scan parses every thread payload.
+  assert.include(
+    (yield* queryPlan(trace.statements.find((s) => s.includes("AS worktree_path")))).join("\n"),
+    "SEARCH orchestration_v2_projection_threads USING INDEX orchestration_v2_projection_threads_worktree_path_idx",
+  );
   assert.deepEqual(yield* store.getThreadWorktreePaths({ includeArchived: true }), [
     { threadId: ThreadId.make("thread:active"), worktreePath: "/worktrees/active" },
     { threadId: ThreadId.make("thread:archived"), worktreePath: "/worktrees/archived" },

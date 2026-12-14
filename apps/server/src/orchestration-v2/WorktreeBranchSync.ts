@@ -23,14 +23,19 @@ export const makeReconcile = Effect.gen(function* () {
   }) {
     if (input.refName === null) return;
     const paths = yield* projections.getThreadWorktreePaths({ includeArchived: true });
-    const matchingPaths = new Set<string>();
-    for (const worktreePath of new Set(paths.map((thread) => thread.worktreePath))) {
-      const realPath =
-        worktreePath === input.cwd
-          ? worktreePath
-          : yield* fs.realPath(worktreePath).pipe(Effect.orElseSucceed(() => null));
-      if (realPath === input.cwd) matchingPaths.add(worktreePath);
-    }
+    const matchingPaths = new Set(
+      yield* Effect.filter(
+        new Set(paths.map((thread) => thread.worktreePath)),
+        (worktreePath) =>
+          worktreePath === input.cwd
+            ? Effect.succeed(true)
+            : fs.realPath(worktreePath).pipe(
+                Effect.map((realPath) => realPath === input.cwd),
+                Effect.orElseSucceed(() => false),
+              ),
+        { concurrency: 16 },
+      ),
+    );
     const matchingThreads = new Map(
       paths
         .filter((thread) => matchingPaths.has(thread.worktreePath))
