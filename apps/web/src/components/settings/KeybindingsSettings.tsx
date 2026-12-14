@@ -81,6 +81,7 @@ import { toastManager } from "../ui/toast";
 import {
   buildKeybindingRows,
   filterKeybindingRows,
+  filterUnboundCommands,
   KEYBINDING_SOURCE_LABELS,
   buildKeybindingCommandOptions,
   buildWhenVariableOptions,
@@ -101,6 +102,7 @@ import {
   whenNodeRemoveLabel,
 } from "./KeybindingsSettings.logic";
 import { SettingsGroup } from "./SettingsGroup";
+import { UnboundKeybindingCommands } from "./UnboundKeybindingCommands";
 import { SettingsPageContainer, SettingsRow, SettingsSection } from "./settingsLayout";
 import { keybindingSearchAnchorId, useSearchableSetting } from "./settingsSearch";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
@@ -1153,15 +1155,9 @@ const KeybindingSettingsRow = memo(function KeybindingSettingsRow(props: Keybind
   );
 });
 
-function useNewKeybindingDraft({
-  allRows,
-  onSave,
-}: {
-  allRows: ReadonlyArray<KeybindingRow>;
-  onSave: (input: ServerUpsertKeybindingInput) => void;
-}) {
+function useNewKeybindingDraft({ allRows, initialCommand, onSave }: NewKeybindingProps) {
   const m = useMessages();
-  const [commandDraft, setCommandDraft] = useState<KeybindingCommand | "">("");
+  const [commandDraft, setCommandDraft] = useState(initialCommand);
   const [draft, setDraft] = useReducer(keybindingRowDraftReducer, {
     keyDraft: "",
     whenDraft: undefined,
@@ -1228,6 +1224,7 @@ function useNewKeybindingDraft({
 type NewKeybindingDraft = ReturnType<typeof useNewKeybindingDraft>;
 
 interface NewKeybindingProps {
+  initialCommand: KeybindingCommand | "";
   commandOptions: ReadonlyArray<KeybindingCommandOption>;
   allRows: ReadonlyArray<KeybindingRow>;
   variables: ReadonlyArray<WhenVariableOption>;
@@ -1263,7 +1260,7 @@ function NewKeybindingCommandSelect({
   return (
     <Combobox
       items={commandOptions}
-      defaultOpen
+      defaultOpen={!draft.commandDraft}
       itemToStringLabel={(command) => commandLabel(command, m)}
       filter={(command, query) => commandMatchesQuery(command, query, m)}
       autoHighlight
@@ -1398,8 +1395,8 @@ function NewKeybindingCancelIcon({
 }
 
 function NewKeybindingSettingsRow(props: NewKeybindingProps) {
-  const { commandOptions, allRows, variables, isSaving, onSave, onCancel } = props;
-  const draft = useNewKeybindingDraft({ allRows, onSave });
+  const { commandOptions, allRows, variables, isSaving, onCancel } = props;
+  const draft = useNewKeybindingDraft(props);
   const gt = useGT();
 
   return (
@@ -1423,7 +1420,11 @@ function NewKeybindingSettingsRow(props: NewKeybindingProps) {
             className="w-56"
           />
           <KeybindingConflictWarning labels={draft.conflictLabels} />
-          <NewKeybindingKeyInput draft={draft} className="w-44" />
+          <NewKeybindingKeyInput
+            draft={draft}
+            autoFocus={!!props.initialCommand}
+            className="w-44"
+          />
           <Button size="sm" disabled={isSaving || !draft.canSave} onClick={draft.save}>
             {isSaving ? gt`Saving` : gt({ context: "verb" })`Save`}
           </Button>
@@ -1544,7 +1545,7 @@ export function KeybindingsSettingsPanel() {
   const [query, setQuery] = useState("");
   const searchInputRef = useRef<HTMLInputElement>(null);
   const [savingCommand, setSavingCommand] = useState<KeybindingCommand | null>(null);
-  const [isAddingBinding, setIsAddingBinding] = useState(false);
+  const [addingCommand, setAddingCommand] = useState<KeybindingCommand | "" | null>(null);
   const searchTargetId = useLocation({ select: (location) => location.hash.replace(/^#/, "") });
   const [handledSearchTargetId, setHandledSearchTargetId] = useState(searchTargetId);
 
@@ -1555,6 +1556,7 @@ export function KeybindingsSettingsPanel() {
   const whenVariables = buildWhenVariableOptions();
   const { commandOptions, allRows } = useKeybindingCatalog();
   const rows = filterKeybindingRows(allRows, query, m);
+  const unboundCommands = filterUnboundCommands(commandOptions, allRows, query, m);
   const groups = groupKeybindingRows(rows);
   // Building every row takes a long frame, so the page opens at once and the list fills in
   // without blocking input. A search the user types renders the same way.
@@ -1609,7 +1611,7 @@ export function KeybindingsSettingsPanel() {
       setSavingCommand(null);
       const failed = results.find((result) => result._tag === "Failure");
       if (!failed) {
-        if (closesNewRow) setIsAddingBinding(false);
+        if (closesNewRow) setAddingCommand(null);
         return;
       }
       if (!isAtomCommandInterrupted(failed)) {
@@ -1684,7 +1686,7 @@ export function KeybindingsSettingsPanel() {
     });
   };
 
-  const cancelAdd = () => setIsAddingBinding(false);
+  const cancelAdd = () => setAddingCommand(null);
 
   const rowActions: KeybindingRowActions = {
     allRows,
@@ -1706,8 +1708,8 @@ export function KeybindingsSettingsPanel() {
           <Button
             type="button"
             variant="outline"
-            disabled={isAddingBinding || !canWriteSettings}
-            onClick={() => setIsAddingBinding(true)}
+            disabled={addingCommand !== null || !canWriteSettings}
+            onClick={() => setAddingCommand("")}
           >
             <PlusIcon aria-hidden className="size-4" />
             <T>Add keybinding</T>
@@ -1742,9 +1744,11 @@ export function KeybindingsSettingsPanel() {
         </p>
       ) : null}
       <div inert={!canWriteSettings} className="flex flex-col gap-8">
-        {isAddingBinding ? (
+        {addingCommand !== null ? (
           <SettingsGroup>
             <NewKeybindingSettingsRow
+              key={addingCommand}
+              initialCommand={addingCommand}
               commandOptions={commandOptions}
               allRows={allRows}
               variables={whenVariables}
@@ -1757,8 +1761,11 @@ export function KeybindingsSettingsPanel() {
 
         {shownGroups === null ? (
           <KeybindingsGroupsSkeleton />
-        ) : shownGroups.length > 0 ? (
-          <KeybindingsGroups groups={shownGroups} savingCommand={savingCommand} {...rowActions} />
+        ) : shownGroups.length > 0 || unboundCommands.length > 0 ? (
+          <>
+            <KeybindingsGroups groups={shownGroups} savingCommand={savingCommand} {...rowActions} />
+            <UnboundKeybindingCommands commands={unboundCommands} onAssign={setAddingCommand} />
+          </>
         ) : (
           <SettingsGroup>
             <div className="px-4 py-12 text-center text-sm text-muted-foreground">

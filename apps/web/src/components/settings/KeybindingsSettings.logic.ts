@@ -428,6 +428,20 @@ export function filterKeybindingRows(
   });
 }
 
+// A command with no binding has no row, so a search lists it separately.
+export function filterUnboundCommands(
+  commandOptions: ReadonlyArray<KeybindingCommandOption>,
+  rows: ReadonlyArray<KeybindingRow>,
+  query: string,
+  resolve: MessageResolver = m,
+): ReadonlyArray<KeybindingCommand> {
+  if (query.trim().length === 0) return [];
+  const boundCommands = new Set(rows.map((row) => row.command));
+  return commandOptions.filter(
+    (command) => !boundCommands.has(command) && commandMatchesQuery(command, query, resolve),
+  );
+}
+
 function collectWhenIdentifiersFromNode(
   node: KeybindingWhenNode | undefined,
   identifiers: Set<string>,
