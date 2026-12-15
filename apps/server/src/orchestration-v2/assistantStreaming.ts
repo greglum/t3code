@@ -1,5 +1,16 @@
-import type { ResponseStreamingMode } from "@t3tools/contracts";
+import type {
+  ProviderThreadId,
+  ProviderTurnId,
+  ResponseStreamingMode,
+  RunId,
+  ThreadId,
+  TurnItemId,
+} from "@t3tools/contracts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+import * as Ref from "effect/Ref";
+import * as Result from "effect/Result";
 
 // List fences can open at any indentation; closers may be at most three spaces deeper.
 // A backtick fence's info string cannot contain a backtick, so "```npm test``` runs" is inline code.
@@ -177,6 +188,8 @@ const ASSISTANT_IDLE_FLUSH_MS = 800;
 
 type StreamedMessage = {
   readonly id: string;
+  readonly threadId: ThreadId;
+  readonly runId: RunId | null;
   readonly text: string;
   readonly streaming: boolean;
 };
@@ -321,6 +334,121 @@ export function makeAssistantStreamingFilter(
         });
       }
       return due;
+    },
+  };
+}
+
+export type UpstreamStreamingDecision =
+  | { readonly _tag: "pass"; readonly event: ProviderAdapter.ProviderAdapterEvent }
+  | {
+      readonly _tag: "emit";
+      readonly event: ProviderAdapter.ProviderAdapterEvent;
+      readonly rootTurnItemOrdinal: null;
+      readonly scheduleIdle: true;
+    }
+  | {
+      readonly _tag: "drop";
+      readonly rootTurnItemOrdinal: number | null;
+      readonly scheduleIdle: boolean;
+    };
+
+/**
+ * Filters held assistant streaming snapshots upstream of `ProviderCommitBatch` so held deltas
+ * drop cleanly instead of becoming non-batchable control barriers.
+ */
+export function makeUpstreamStreamingFilter(
+  filter: ReturnType<typeof makeAssistantStreamingFilter>,
+  identity: {
+    readonly threadId: ThreadId;
+    readonly runId: RunId;
+    readonly providerThreadId: ProviderThreadId;
+  },
+) {
+  const reservedTurnItemIds = new Set<TurnItemId>();
+  const prefiltered = new WeakMap<
+    ProviderAdapter.ProviderAdapterEvent,
+    ProviderAdapter.ProviderAdapterEvent | null
+  >();
+  const evaluate = (
+    event: ProviderAdapter.ProviderAdapterEvent,
+    now: number,
+    ownedThreadIds: ReadonlySet<ThreadId>,
+    rootProviderTurnId: ProviderTurnId | null,
+  ): UpstreamStreamingDecision => {
+    if (
+      event.type === "node.updated" &&
+      event.node.kind === "assistant_message" &&
+      event.node.status === "running" &&
+      event.node.threadId === identity.threadId &&
+      (event.node.providerThreadId === null ||
+        event.node.providerThreadId === identity.providerThreadId)
+    )
+      return { _tag: "drop", rootTurnItemOrdinal: null, scheduleIdle: false };
+    const message = streamedMessage(event);
+    if (!message) return { _tag: "pass", event };
+    if (
+      message.runId !== identity.runId &&
+      (message.threadId === identity.threadId || !ownedThreadIds.has(message.threadId))
+    )
+      return { _tag: "pass", event };
+    const delivered = filter.filter(event, now);
+    if (delivered === null) {
+      if (
+        event.type === "turn_item.updated" &&
+        message.streaming &&
+        !reservedTurnItemIds.has(event.turnItem.id)
+      ) {
+        reservedTurnItemIds.add(event.turnItem.id);
+        prefiltered.set(event, null);
+        return { _tag: "emit", event, rootTurnItemOrdinal: null, scheduleIdle: true };
+      }
+      return {
+        _tag: "drop",
+        rootTurnItemOrdinal:
+          event.type === "turn_item.updated" && event.turnItem.providerTurnId === rootProviderTurnId
+            ? event.turnItem.ordinal
+            : null,
+        scheduleIdle: true,
+      };
+    }
+    if (event.type === "turn_item.updated") reservedTurnItemIds.add(event.turnItem.id);
+    prefiltered.set(delivered, delivered);
+    return { _tag: "emit", event: delivered, rootTurnItemOrdinal: null, scheduleIdle: true };
+  };
+  return {
+    resolve(event: ProviderAdapter.ProviderAdapterEvent, now: number) {
+      const cached = prefiltered.get(event);
+      return cached !== undefined ? cached : filter.filter(event, now);
+    },
+    evaluate,
+    step<
+      Routing extends {
+        readonly ownedThreadIds: ReadonlySet<ThreadId>;
+        readonly rootProviderTurnId: ProviderTurnId | null;
+      },
+    >(deps: {
+      readonly rootTerminalSeen: Ref.Ref<boolean>;
+      readonly eventRouting: Ref.Ref<Routing>;
+      readonly latestTurnItemOrdinal: Ref.Ref<number>;
+      readonly scheduleIdleFlush: Effect.Effect<void>;
+    }) {
+      return Effect.fnUntraced(function* (event: ProviderAdapter.ProviderAdapterEvent) {
+        if (yield* Ref.get(deps.rootTerminalSeen)) return Result.succeed(event);
+        const routing = yield* Ref.get(deps.eventRouting);
+        const decision = evaluate(
+          event,
+          DateTime.toEpochMillis(yield* DateTime.now),
+          routing.ownedThreadIds,
+          routing.rootProviderTurnId,
+        );
+        if (decision._tag === "pass") return Result.succeed(decision.event);
+        if (decision.rootTurnItemOrdinal !== null) {
+          const ordinal = decision.rootTurnItemOrdinal;
+          yield* Ref.update(deps.latestTurnItemOrdinal, (current) => Math.max(current, ordinal));
+        }
+        if (decision.scheduleIdle) yield* deps.scheduleIdleFlush;
+        return decision._tag === "emit" ? Result.succeed(decision.event) : Result.failVoid;
+      });
     },
   };
 }

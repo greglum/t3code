@@ -1,4 +1,4 @@
-import { makeAssistantStreamingFilter } from "./assistantStreaming.ts";
+import { makeAssistantStreamingFilter, makeUpstreamStreamingFilter } from "./assistantStreaming.ts";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import {
   isDelegatedAppThread,
@@ -1430,6 +1430,7 @@ export const layer: Layer.Layer<
         let rootTurnOwnershipChecked = false;
         const usage = makeTurnUsageCheckpoints();
         const assistantStreaming = makeAssistantStreamingFilter(responseStreamingMode);
+        const upstreamStreaming = makeUpstreamStreamingFilter(assistantStreaming, routeIdentity);
         // Set when ingestion ends or finalization settles the run's open items, which a later
         // streaming snapshot must not reopen.
         let idleFlushClosed = false;
@@ -2152,7 +2153,7 @@ export const layer: Layer.Layer<
             if (hold) return yield* scheduleIdleFlush;
           }
           let storedEventCount = 0;
-          const deliveredEvent = assistantStreaming.filter(event, now);
+          const deliveredEvent = upstreamStreaming.resolve(event, now);
           const startedRootTurn =
             event.type === "provider_turn.updated" &&
             event.providerTurn.runAttemptId === input.attempt.id &&
@@ -2258,6 +2259,14 @@ export const layer: Layer.Layer<
             // Image reads happen here, before an event can join the shared provider commit.
             eventSubscription.events.pipe(
               Stream.mapEffect(withMessageMediaSizes),
+              Stream.filterMapEffect(
+                upstreamStreaming.step({
+                  rootTerminalSeen,
+                  eventRouting,
+                  latestTurnItemOrdinal,
+                  scheduleIdleFlush,
+                }),
+              ),
               Stream.merge(Stream.fromQueue(idleFlushTicks), { haltStrategy: "left" }),
             ),
             (event) =>
@@ -2270,9 +2279,7 @@ export const layer: Layer.Layer<
               if (yield* agentTurnsSettled) yield* endPreviewActivity;
               return yield* shouldStopProviderEventIngestion;
             }),
-            // A streamed snapshot the filter will hold back writes nothing, so it stays out of
-            // the shared commit. Only a hint: ingestion decides again when the snapshot runs.
-            // Untraced: it runs for every snapshot.
+            // Untraced: runs for every snapshot entering the shared commit.
             Effect.fnUntraced(function* (
               event: ProviderAdapter.ProviderAdapterEvent | { readonly type: "idle_flush" },
             ) {
@@ -2294,10 +2301,8 @@ export const layer: Layer.Layer<
                   isSettledTurnItemStatus(event.turnItem.status)
                 )
                   return false;
-                // The first held snapshot of a turn item still reserves its position.
-                if (!reservedHeldTurnItemIds.has(event.turnItem.id)) return true;
               }
-              return !assistantStreaming.holds(event, DateTime.toEpochMillis(yield* DateTime.now));
+              return true;
             }),
             { threadId: input.run.threadId, delegated: isDelegatedAppThread(input.appThread) },
           )

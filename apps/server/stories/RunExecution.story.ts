@@ -7,6 +7,9 @@ import {
 import { Provider, Story, Thread } from "../testkit/story/Story.ts";
 import * as Quiescence from "@t3tools/shared/Quiescence";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Tracer from "effect/Tracer";
+import type { ProviderEventBuilder } from "../testkit/story/ProviderEvents.ts";
 import { CodexAppServerRequestError } from "effect-codex-app-server/errors";
 import { vi } from "vite-plus/test";
 import * as McpAppModelContext from "../src/mcpApps/McpAppModelContext.ts";
@@ -296,6 +299,154 @@ describe("Spec: Run Execution", () => {
         Story.emit(Provider.nativeChild(parent, { child, status: "completed" })),
       );
     });
+
+    it.effect(
+      "held streaming snapshots do not split ProviderCommitBatch flushes and preserve item order",
+      () =>
+        Effect.gen(function* () {
+          const flushes: Array<{ readonly workItems: number; readonly coalesced: number }> = [];
+          const tracer = Tracer.make({
+            span(options) {
+              const span = new Tracer.NativeSpan(options);
+              const end = span.end.bind(span);
+              span.end = (time, exit) => {
+                end(time, exit);
+                if (
+                  span.name === "orchestrationV2.ProviderCommitBatch.flush" &&
+                  Exit.isSuccess(exit)
+                ) {
+                  flushes.push({
+                    workItems: Number(span.attributes.get("orchestration_v2.work_item_count") ?? 0),
+                    coalesced: Number(
+                      span.attributes.get("orchestration_v2.coalesced_work_item_count") ?? 0,
+                    ),
+                  });
+                }
+              };
+              return span;
+            },
+          });
+          const burst = (
+            threadId: ReturnType<typeof Thread.ref>,
+            builders: ReadonlyArray<ProviderEventBuilder>,
+          ): ProviderEventBuilder => ({
+            _tag: "ProviderEventBuilder",
+            label: "streaming burst",
+            threadId,
+            build: (turn, ctx) =>
+              Effect.forEach(builders, (builder) => builder.build(turn, ctx)).pipe(
+                Effect.map((parts) => ({
+                  events: parts.flatMap((part) => part.events),
+                  ...(parts.at(-1)?.ingested === undefined
+                    ? {}
+                    : { ingested: parts.at(-1)!.ingested }),
+                })),
+              ),
+          });
+          const t1 = Thread.ref("streaming-batch-burst");
+          const finalA = "Para 1.\n\npart 3 done.";
+          const finalB = "Para 2.\n\npart 3 done.";
+          const finalC = "Para 3.\n\npart 1 done.";
+          const finalD = "checking files done.";
+          let burstFlushes: typeof flushes = [];
+          yield* paragraphs(
+            Story.runningTurn(t1, "stream without barrier stalls"),
+            Story.emit(
+              burst(t1, [
+                Provider.assistantSnapshot(t1, {
+                  id: "burst-a",
+                  text: "Para 1.\n\npart 1",
+                  streaming: true,
+                }),
+                Provider.assistantSnapshot(t1, {
+                  id: "burst-a",
+                  text: "Para 1.\n\npart 2",
+                  streaming: true,
+                }),
+                Provider.assistantSnapshot(t1, {
+                  id: "burst-a",
+                  text: "Para 1.\n\npart 3",
+                  streaming: true,
+                }),
+                Provider.assistantSnapshot(t1, {
+                  id: "burst-b",
+                  text: "Para 2.\n\npart 1",
+                  streaming: true,
+                }),
+                Provider.assistantSnapshot(t1, {
+                  id: "burst-b",
+                  text: "Para 2.\n\npart 2",
+                  streaming: true,
+                }),
+                Provider.assistantSnapshot(t1, {
+                  id: "burst-b",
+                  text: "Para 2.\n\npart 3",
+                  streaming: true,
+                }),
+                Provider.assistantSnapshot(t1, {
+                  id: "burst-c",
+                  text: "Para 3.\n\npart 1",
+                  streaming: true,
+                }),
+              ]),
+            ),
+            Story.projection(t1, (p) => {
+              burstFlushes = [...flushes];
+              assert.equal(messageText(p, "burst-a"), "Para 1.\n\n");
+              assert.equal(messageText(p, "burst-b"), "Para 2.\n\n");
+              assert.equal(messageText(p, "burst-c"), "Para 3.\n\n");
+            }),
+            // First held turn item reserves its position before the tool call; later held deltas drop.
+            Story.emit(
+              Provider.noWait(
+                Provider.assistantSnapshot(t1, {
+                  id: "burst-d",
+                  text: "checking",
+                  streaming: true,
+                }),
+              ),
+            ),
+            Story.emit(
+              Provider.noWait(
+                Provider.assistantSnapshot(t1, {
+                  id: "burst-d",
+                  text: "checking files",
+                  streaming: true,
+                }),
+              ),
+            ),
+            Story.emit(
+              Provider.commandItem(t1, { id: "cmd-1", command: "ls", status: "completed" }),
+            ),
+            Story.emit(
+              Provider.assistantSnapshot(t1, { id: "burst-a", text: finalA, streaming: false }),
+            ),
+            Story.emit(
+              Provider.assistantSnapshot(t1, { id: "burst-b", text: finalB, streaming: false }),
+            ),
+            Story.emit(
+              Provider.assistantSnapshot(t1, { id: "burst-c", text: finalC, streaming: false }),
+            ),
+            Story.emit(
+              Provider.assistantSnapshot(t1, { id: "burst-d", text: finalD, streaming: false }),
+            ),
+            Story.emit(Provider.turnCompleted(t1)),
+            Story.projection(t1, (p) => {
+              assert.equal(messageText(p, "burst-a"), finalA);
+              assert.equal(messageText(p, "burst-b"), finalB);
+              assert.equal(messageText(p, "burst-c"), finalC);
+              assert.equal(messageText(p, "burst-d"), finalD);
+              const itemIds: ReadonlyArray<string> = p.turnItems.map((item) => item.id);
+              assert.isBelow(itemIds.indexOf("item:burst-d"), itemIds.indexOf("cmd-1"));
+            }),
+          ).pipe(Effect.withTracer(tracer));
+          assert.equal(
+            burstFlushes.reduce((total, flush) => total + flush.workItems, 0),
+            6,
+          );
+          assert.isAtLeast(burstFlushes.length, 1);
+        }),
+    );
   });
 });
 
