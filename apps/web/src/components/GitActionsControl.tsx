@@ -1,7 +1,7 @@
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { sourceControlInstallHintText } from "@t3tools/client-runtime/contract-labels";
-import { msg, T, useGT, useMessages, Var, select } from "gt-react";
-import { m, type MessageResolver } from "../i18n/messages";
+import { mSource, msg, T, useGT, useMessages, Var, select } from "gt-react";
+import type { MessageResolver } from "../i18n/messages";
 import { changeRequestTermKind } from "./pullRequest/changeRequestTerm";
 import { ThreadDetailsControl } from "./chat/ThreadDetailsControl";
 import { useAtomMount, useAtomValue } from "@effect/atom-react";
@@ -70,6 +70,7 @@ import {
   resolveQuickAction,
   resolveThreadBranchUpdate,
 } from "./GitActionsControl.logic";
+import { toBranchActionErrorMessage } from "./BranchToolbar.logic";
 import { WizardPopup, WizardHeader, WizardSteps, WizardPanel, WizardFooter } from "./ui/wizard";
 import { StartTruncatedPath } from "./StartTruncatedPath";
 import { Button } from "~/components/ui/button";
@@ -104,11 +105,7 @@ import { useProjectClone } from "~/state/projectClones";
 import { readEnvironmentScope, useEnvironmentScope } from "~/state/session";
 import { useEnvironmentQuery } from "~/state/query";
 import { useFilesystemReadAccess } from "~/state/filesystem";
-import { reviewEnvironment } from "~/state/review";
-import {
-  branchChangesStatusRevision,
-  revisionedQuery,
-} from "@t3tools/client-runtime/state/revisionedQuery";
+import { useChangesPreview } from "./useChangesPreview";
 import {
   selectThreadBranchBaseRef,
   useDiffPanelSessionStore,
@@ -251,7 +248,7 @@ function getPublishProviderReadiness(
     provider: SourceControlProviderKind;
     sourceControlProviders: ReadonlyArray<SourceControlProviderDiscoveryItem>;
   },
-  resolve: MessageResolver = m,
+  resolve: MessageResolver = mSource,
 ): { readonly ready: boolean; readonly hint: string | null } {
   const discovered = input.sourceControlProviders.find(
     (provider) => provider.kind === input.provider,
@@ -591,7 +588,7 @@ function PublishRepositoryDialog(props: PublishRepositoryDialogProps) {
       if (result._tag === "Failure") {
         if (!isAtomCommandInterrupted(result)) {
           const error = squashAtomCommandFailure(result);
-          setPublishError(thrownErrorMessage(error, m) ?? gt`An error occurred.`);
+          setPublishError(thrownErrorMessage(error, messages) ?? gt`An error occurred.`);
         }
         return;
       }
@@ -1069,32 +1066,18 @@ function CheckoutGitActionsControl({
   const ignoreWhitespace =
     useDiffPanelSessionStore((state) => state.ignoreWhitespace) ?? ignoreWhitespaceSetting;
   const { canReadFiles } = useFilesystemReadAccess(activeEnvironmentId, messages);
-  // Same input and workspace revision as the Diff panel's branch query, so both read one
-  // cached result, under the same status detail.
-  const changesStatusRevision = branchChangesStatusRevision(gitStatusForActions) ?? null;
-  const changesPreview = useEnvironmentQuery(
-    showChanges &&
-      isRepo &&
-      canReadFiles &&
-      changesStatusRevision !== null &&
-      activeEnvironmentId !== null &&
-      gitCwd !== null
-      ? revisionedQuery(
-          reviewEnvironment.diffPreview({
-            environmentId: activeEnvironmentId,
-            input: {
-              cwd: gitCwd,
-              ...(changesBaseRef ? { baseRef: changesBaseRef } : {}),
-              ignoreWhitespace,
-              metadataOnly: true,
-              sourceKind: "branch-range",
-            },
-          }),
-          workspaceMutationId,
-          { detail: changesStatusRevision },
-        )
-      : null,
-  );
+  const changesPreview = useChangesPreview({
+    activeThreadRef,
+    activeEnvironmentId,
+    gitCwd,
+    gitStatus: gitStatusForActions,
+    showChanges,
+    isRepo,
+    canReadFiles,
+    changesBaseRef,
+    ignoreWhitespace,
+    workspaceMutationId,
+  });
   const resolvedChangesTotals = resolveChangesTotals(
     gitStatusForActions,
     changesPreview.data?.sources.find((source) => source.kind === "branch-range"),
@@ -1322,7 +1305,7 @@ function CheckoutGitActionsControl({
         stackedThreadToast({
           type: "error",
           title: gt`Action failed`,
-          description: thrownErrorMessage(error, m) ?? gt`An error occurred.`,
+          description: toBranchActionErrorMessage(error, messages),
           timeout: errorToastTiming.timeout,
           ...(scopedToastData !== undefined ? { data: scopedToastData } : {}),
         }),
@@ -1414,7 +1397,7 @@ function CheckoutGitActionsControl({
             stackedThreadToast({
               type: "error",
               title: gt`Pull failed`,
-              description: thrownErrorMessage(error, m) ?? gt`An error occurred.`,
+              description: toBranchActionErrorMessage(error, messages),
               timeout: errorToastTiming.timeout,
               ...(threadToastData !== undefined ? { data: threadToastData } : {}),
             }),
@@ -1486,7 +1469,7 @@ function CheckoutGitActionsControl({
         stackedThreadToast({
           type: "error",
           title: gt`Unable to open file`,
-          description: thrownErrorMessage(error, m) ?? gt`An error occurred.`,
+          description: thrownErrorMessage(error, messages) ?? gt`An error occurred.`,
           ...(threadToastData !== undefined ? { data: threadToastData } : {}),
         }),
       );
@@ -1524,7 +1507,7 @@ function CheckoutGitActionsControl({
         stackedThreadToast({
           type: "error",
           title: gt`Git initialization failed`,
-          description: thrownErrorMessage(error, m) ?? gt`An error occurred.`,
+          description: thrownErrorMessage(error, messages) ?? gt`An error occurred.`,
           ...(threadToastData !== undefined ? { data: threadToastData } : {}),
         }),
       );
@@ -1765,8 +1748,9 @@ function CheckoutGitActionsControl({
       )}
 
       {showChanges && isRepo && !quietEmptyDraft ? (
-        <Tooltip>
+        <Tooltip {...changesPreview.tooltipProps}>
           <TooltipTrigger
+            {...changesPreview.triggerProps}
             render={
               <ThreadDetailsControl
                 type="button"
@@ -1829,6 +1813,11 @@ function CheckoutGitActionsControl({
                 breakdown={changesBreakdown}
                 total={{ additions: changesTotals.insertions, deletions: changesTotals.deletions }}
               />
+            </TooltipPopup>
+          ) : changesPreview.isBreakdownPending &&
+            (changesTotals.insertions > 0 || changesTotals.deletions > 0) ? (
+            <TooltipPopup side="bottom">
+              <T>Loading breakdown</T>
             </TooltipPopup>
           ) : null}
         </Tooltip>
