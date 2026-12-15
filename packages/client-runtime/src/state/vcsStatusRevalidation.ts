@@ -75,3 +75,63 @@ export function createVcsStatusRevalidationAtomFamily<
   return (target: VcsStatusRevalidationTarget | null): Atom.Atom<void> =>
     target === null ? idle : family({ environmentId: target.environmentId, cwd: target.cwd });
 }
+
+export interface VcsStatusRevisionRefreshTarget {
+  readonly environmentId: EnvironmentId;
+  readonly cwd: string;
+  readonly revision: string | null;
+  readonly pending: boolean;
+}
+
+/**
+ * Refreshes a checkout's local VCS status in place when a thread's workspace
+ * revision advances, so the live status stream stays open across tool calls.
+ */
+export function createVcsStatusRevisionRefreshAtomFamily<R>(input: {
+  readonly refreshLocalStatus: AtomCommand<
+    { readonly environmentId: EnvironmentId; readonly input: { readonly cwd: string } },
+    R,
+    unknown
+  >;
+}) {
+  const seenByRegistry = new WeakMap<AtomRegistry.AtomRegistry, Map<string, string | null>>();
+  const seenFor = (registry: AtomRegistry.AtomRegistry) => {
+    let seen = seenByRegistry.get(registry);
+    if (seen === undefined) {
+      seen = new Map();
+      seenByRegistry.set(registry, seen);
+    }
+    return seen;
+  };
+  const family = Atom.family((key: string) => {
+    const [environmentId, cwd, revision, pending] = JSON.parse(key) as [
+      EnvironmentId,
+      string,
+      string | null,
+      boolean,
+    ];
+    const checkoutKey = JSON.stringify([environmentId, cwd]);
+    return Atom.make((get) => {
+      const seen = seenFor(get.registry);
+      if (!seen.has(checkoutKey)) {
+        seen.set(checkoutKey, revision);
+        return;
+      }
+      if (revision === null) return;
+      if (seen.get(checkoutKey) === revision) return;
+      seen.set(checkoutKey, revision);
+      if (pending) return;
+      void runAtomCommand(
+        get.registry,
+        input.refreshLocalStatus,
+        { environmentId, input: { cwd } },
+        { reportFailure: false },
+      );
+    }).pipe(Atom.withLabel(`vcs-status-revision-refresh:${key}`));
+  });
+  const idle = Atom.make<void>(undefined).pipe(Atom.withLabel("vcs-status-revision-refresh:idle"));
+  return (target: VcsStatusRevisionRefreshTarget | null): Atom.Atom<void> =>
+    target === null
+      ? idle
+      : family(JSON.stringify([target.environmentId, target.cwd, target.revision, target.pending]));
+}

@@ -3,7 +3,10 @@ import * as Effect from "effect/Effect";
 import { Atom, AtomRegistry } from "effect/reactivity";
 import { describe, expect, it, vi } from "vite-plus/test";
 
-import { createVcsStatusRevalidationAtomFamily } from "./vcsStatusRevalidation.ts";
+import {
+  createVcsStatusRevalidationAtomFamily,
+  createVcsStatusRevisionRefreshAtomFamily,
+} from "./vcsStatusRevalidation.ts";
 
 const environmentId = EnvironmentId.make("environment-1");
 
@@ -91,6 +94,40 @@ describe("createVcsStatusRevalidationAtomFamily", () => {
       input: { cwd: "/repo", omitResult: true },
     });
     unmount();
+    registry.dispose();
+  });
+});
+
+describe("createVcsStatusRevisionRefreshAtomFamily", () => {
+  it("refreshes in place only when a checkout's settled revision advances", () => {
+    const run = vi.fn(() => Effect.succeed(null));
+    const family = createVcsStatusRevisionRefreshAtomFamily({
+      refreshLocalStatus: { label: "refresh-local-status", run },
+    });
+    const registry = AtomRegistry.make();
+    const otherEnvironmentId = EnvironmentId.make("environment-2");
+
+    registry.mount(family(null))();
+    registry.mount(family({ environmentId, cwd: "/repo", revision: "visit:1", pending: true }))();
+    registry.mount(family({ environmentId, cwd: "/repo", revision: "visit:1", pending: false }))();
+    expect(run).not.toHaveBeenCalled();
+
+    registry.mount(family({ environmentId, cwd: "/repo", revision: "tool-1", pending: false }))();
+    registry.mount(family({ environmentId, cwd: "/repo", revision: null, pending: false }))();
+    registry.mount(family({ environmentId, cwd: "/repo", revision: "tool-1", pending: false }))();
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(run).toHaveBeenCalledWith(expect.anything(), { environmentId, input: { cwd: "/repo" } });
+
+    registry.mount(family({ environmentId, cwd: "/other", revision: "other-1", pending: false }))();
+    registry.mount(
+      family({
+        environmentId: otherEnvironmentId,
+        cwd: "/repo",
+        revision: "env2-1",
+        pending: false,
+      }),
+    )();
+    expect(run).toHaveBeenCalledTimes(1);
     registry.dispose();
   });
 });
