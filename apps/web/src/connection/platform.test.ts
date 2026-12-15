@@ -1,6 +1,7 @@
 import {
   AuthStandardClientScopes,
   EnvironmentId,
+  ORCHESTRATION_PROTOCOL_VERSION,
   type DesktopBridge,
   type DesktopSshEnvironmentBootstrap,
   type DesktopSshEnvironmentTarget,
@@ -8,21 +9,31 @@ import {
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import { afterEach, vi } from "vite-plus/test";
+import { RemoteEnvironmentAuthorization } from "@t3tools/client-runtime/authorization";
 import {
   ConnectionBlockedError,
+  ConnectionResolver,
   ConnectionTransientError,
+  CredentialStore,
+  ProfileStore,
 } from "@t3tools/client-runtime/connection";
+import { ClientCapabilities } from "@t3tools/client-runtime/platform";
+import { layerRemoteHttpClient } from "@t3tools/client-runtime/rpc";
 
 import {
   canRetainCachedPlatformRegistrationAfterRefreshFailure,
   canReuseCachedPlatformRegistration,
   isRejectedSecondaryBootstrap,
+  loadPrimaryConnectionRegistration,
   nextRejectedSecondaryBootstrap,
   prepareDesktopSshEnvironment,
   provisionDesktopSshEnvironment,
   secondaryRegistrationsToRetainAfterTopologyRead,
 } from "./platform.ts";
+import { takePrimaryDescriptor } from "./primaryDescriptorHandoff.ts";
 import { APP_VERSION } from "../branding.ts";
 
 const TARGET: DesktopSshEnvironmentTarget = {
@@ -413,4 +424,89 @@ describe("desktop-local bearer cache across token changes", () => {
     ).toBe(true);
     expect(canReuseCachedPlatformRegistration(cached, "http://b|ws://b", 10_000)).toBe(false);
   });
+});
+
+describe("primary environment startup", () => {
+  it.effect("reads the descriptor once on a returning load and again on reconnect", () =>
+    Effect.gen(function* () {
+      const descriptorReads: Array<string> = [];
+      vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
+        const url = new URL(input instanceof Request ? input.url : input);
+        if (url.pathname === "/.well-known/t3/environment") descriptorReads.push(url.href);
+        return Response.json({
+          environmentId: "environment-primary",
+          label: "Primary environment",
+          platform: { os: "linux", arch: "x64" },
+          serverVersion: "0.0.0-test",
+          orchestrationProtocolVersion: ORCHESTRATION_PROTOCOL_VERSION,
+          capabilities: { repositoryIdentity: true },
+        });
+      });
+      const layerResolver = ConnectionResolver.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            layerRemoteHttpClient(globalThis.fetch),
+            Layer.succeed(
+              ClientCapabilities.PrimaryEnvironmentAuth,
+              ClientCapabilities.PrimaryEnvironmentAuth.of({
+                bearerToken: Effect.succeedNone,
+                takeCheckedDescriptor: takePrimaryDescriptor,
+              }),
+            ),
+            Layer.succeed(
+              ClientCapabilities.ClientPresentation,
+              ClientCapabilities.ClientPresentation.of({
+                metadata: { label: "Test Client", deviceType: "desktop", surface: "web" },
+              }),
+            ),
+            // The cookie-authenticated primary touches no saved route, credential or SSH host.
+            Layer.succeed(
+              RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization,
+              RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization.of({
+                authorizeBearer: () => Effect.die("unused"),
+                authorizeDpop: () => Effect.die("unused"),
+                authorizeDpopHttp: () => Effect.die("unused"),
+                authorizeDirectDpop: () => Effect.die("unused"),
+                authorizeDirectDpopHttp: () => Effect.die("unused"),
+                rememberCheckedDescriptor: () => Effect.die("unused"),
+                renewDpopBeforeExpiry: () => Effect.die("unused"),
+              }),
+            ),
+            Layer.succeed(
+              ClientCapabilities.SshEnvironmentGateway,
+              ClientCapabilities.SshEnvironmentGateway.of({
+                provision: () => Effect.die("unused"),
+                prepare: () => Effect.die("unused"),
+                disconnect: () => Effect.die("unused"),
+              }),
+            ),
+            Layer.succeed(
+              ProfileStore.ConnectionProfileStore,
+              ProfileStore.make({
+                get: () => Effect.succeedNone,
+                put: () => Effect.die("unused"),
+                remove: () => Effect.die("unused"),
+              }),
+            ),
+            CredentialStore.layerMemory(),
+          ),
+        ),
+      );
+
+      const registration = yield* loadPrimaryConnectionRegistration({
+        source: "window-origin",
+        target: { httpBaseUrl: "http://127.0.0.1:3773", wsBaseUrl: "ws://127.0.0.1:3773" },
+      });
+      const resolver = yield* ConnectionResolver.ConnectionResolver.pipe(
+        Effect.provide(layerResolver),
+      );
+      const entry = { target: registration.target, profile: Option.none(), enabled: true };
+
+      yield* resolver.prepare(entry);
+      expect(descriptorReads).toHaveLength(1);
+      // A reconnect may reach a restarted or replaced server, so it reads again.
+      yield* resolver.prepare(entry);
+      expect(descriptorReads).toHaveLength(2);
+    }),
+  );
 });
