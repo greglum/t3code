@@ -257,6 +257,27 @@ const make = Effect.gen(function* () {
   const invalidateDetail = (project: ProjectTrackerBinding, key: string) =>
     Cache.invalidate(details, new DetailRead(detailCacheKey(project, key), Effect.never));
 
+  const readCachedDetail = (
+    project: SupportedProject,
+    scope: string,
+    key: string,
+    operation: string,
+  ) =>
+    Cache.get(
+      details,
+      new DetailRead(
+        detailCacheKey({ ...project, scope: scope.trim() }, key),
+        project.api
+          .getIssue({
+            cwd: project.project.workspaceRoot,
+            host: project.host,
+            scope,
+            key,
+          })
+          .pipe(Effect.mapError(toIssueError(operation))),
+      ),
+    );
+
   const resolveStandaloneBindings = Effect.fn("IssueService.resolveStandaloneBindings")(function* (
     binding: IssueTrackerProjectBinding | undefined,
   ) {
@@ -670,37 +691,38 @@ const make = Effect.gen(function* () {
         input.refresh === true ? invalidateDetail(project, input.key) : Effect.void,
       ),
       Effect.flatMap((project) =>
-        Cache.get(
-          details,
-          new DetailRead(
-            detailCacheKey(project, input.key),
-            project.api
-              .getIssue({
-                cwd: project.project.workspaceRoot,
-                host: project.host,
-                scope: project.scope,
-                key: input.key,
-              })
-              .pipe(Effect.mapError(toIssueError("detail"))),
-          ),
-        ).pipe(Effect.map((issue) => toDetail(project, issue))),
+        readCachedDetail(project, project.scope, input.key, "detail").pipe(
+          Effect.map((issue) => toDetail(project, issue)),
+        ),
       ),
     );
 
   const linkMetadata: IssueService["Service"]["linkMetadata"] = (input) =>
     requireProject(input).pipe(
-      Effect.flatMap((project) => {
-        const read = project.api.getIssueLink ?? project.api.getIssue;
-        return read({
-          cwd: project.project.workspaceRoot,
-          host: project.host,
-          scope: project.scope,
-          key: input.key,
-        }).pipe(
+      Effect.flatMap((project) =>
+        Cache.getOption(
+          details,
+          new DetailRead(detailCacheKey(project, input.key), Effect.never),
+        ).pipe(
+          Effect.flatMap(
+            Option.match({
+              onSome: Effect.succeed,
+              onNone: () =>
+                project.api.getIssueLink !== undefined
+                  ? project.api
+                      .getIssueLink({
+                        cwd: project.project.workspaceRoot,
+                        host: project.host,
+                        scope: project.scope,
+                        key: input.key,
+                      })
+                      .pipe(Effect.mapError(toIssueError("detail")))
+                  : readCachedDetail(project, project.scope, input.key, "detail"),
+            }),
+          ),
           Effect.map(({ title, url, displayKey }) => ({ title, url, displayKey })),
-          Effect.mapError(toIssueError("detail")),
-        );
-      }),
+        ),
+      ),
     );
 
   const comments: IssueService["Service"]["comments"] = (input) =>
@@ -999,14 +1021,7 @@ const make = Effect.gen(function* () {
           { projectId: preferredProjectId, tracker, scope: link.scope },
           standalone.api,
         );
-        const issue = yield* served.api
-          .getIssue({
-            cwd: served.project.workspaceRoot,
-            host: served.host,
-            scope: link.scope,
-            key: link.key,
-          })
-          .pipe(Effect.mapError(toIssueError("resolveUrl")));
+        const issue = yield* readCachedDetail(served, link.scope, link.key, "resolveUrl");
         const canonicalUrl = parseUrl(issue.url);
         const canonical = canonicalUrl === null ? null : standalone.api.parseIssueUrl(canonicalUrl);
         if (canonical === null || canonical.workspace !== standalone.link.workspace) {
@@ -1030,14 +1045,9 @@ const make = Effect.gen(function* () {
       for (const accountId of accounts) {
         const found = serve(onTracker.filter((project) => project.accountId === accountId));
         if (found === null) continue;
-        const read = yield* found.lender.api
-          .getIssue({
-            cwd: found.lender.project.workspaceRoot,
-            host: found.lender.host,
-            scope: link.scope,
-            key: link.key,
-          })
-          .pipe(Effect.mapError(toIssueError("resolveUrl")), Effect.result);
+        const read = yield* readCachedDetail(found.lender, link.scope, link.key, "resolveUrl").pipe(
+          Effect.result,
+        );
         if (read._tag === "Failure") {
           // Another workspace's account not having the key is a miss, not why the link failed.
           if (failure === null || isNotFound(failure)) failure = read.failure;
