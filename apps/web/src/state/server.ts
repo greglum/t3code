@@ -2,6 +2,7 @@ import {
   DEFAULT_SERVER_SETTINGS,
   type EnvironmentId,
   type EnvironmentTheme,
+  type HostPressure,
   type ServerConfig,
   type ServerConfigStreamEvent,
   type ServerLifecycleLegacyThreadMigrationPayload,
@@ -32,11 +33,58 @@ import { primaryEnvironmentIdAtom, localEnvironmentIdAtom } from "./primaryEnvir
 import { environmentSession } from "./session";
 import { reuseProvidersIgnoringCheckedAt } from "./serverProviders.logic";
 
-export const serverEnvironment = createServerEnvironmentAtoms(connectionAtomRuntime, {
-  initialConfigValueAtom: environmentSession.initialConfigValueAtom,
+function withoutHostPressure(config: ServerConfig, previous: ServerConfig | null): ServerConfig {
+  let next = config;
+  if (Object.hasOwn(config, "hostPressure")) {
+    const { hostPressure: _hostPressure, ...rest } = config;
+    next = rest;
+  }
+  if (previous === null) return next;
+  const keys = Object.keys(next) as Array<keyof ServerConfig>;
+  return keys.length === Object.keys(previous).length &&
+    keys.every((key) => Object.hasOwn(previous, key) && Object.is(previous[key], next[key]))
+    ? previous
+    : next;
+}
+
+const rawServerEnvironment = createServerEnvironmentAtoms(connectionAtomRuntime, {
+  initialConfigValueAtom: (environmentId) =>
+    environmentSession.initialConfigValueAtom(environmentId),
   ...WEB_SERVER_CONFIG_SUBSCRIPTION_OPTIONS,
   omitRefreshedProviders: true,
 });
+
+const emptyConfigAtom = Atom.make<ServerConfig | null>(null).pipe(
+  Atom.withLabel("web-environment-config:empty"),
+);
+// Keep hostPressure off configValueAtom so pressure samples only notify pressure widgets.
+const webConfigValueAtom = Atom.family((environmentId: EnvironmentId | null) =>
+  environmentId === null
+    ? emptyConfigAtom
+    : Atom.make((get): ServerConfig | null => {
+        const config = get(rawServerEnvironment.configValueAtom(environmentId));
+        if (config === null) return null;
+        return withoutHostPressure(config, Option.getOrNull(get.self<ServerConfig | null>()));
+      }).pipe(Atom.withLabel(`web-environment-config:${environmentId}`)),
+);
+
+const emptyHostPressureAtom = Atom.make<HostPressure | undefined>(undefined).pipe(
+  Atom.withLabel("web-environment-host-pressure:empty"),
+);
+const webHostPressureValueAtom = Atom.family((environmentId: EnvironmentId | null) =>
+  environmentId === null
+    ? emptyHostPressureAtom
+    : Atom.make(
+        (get): HostPressure | undefined =>
+          get(rawServerEnvironment.configValueAtom(environmentId))?.hostPressure,
+      ).pipe(Atom.withLabel(`web-environment-host-pressure:${environmentId}`)),
+);
+
+export const serverEnvironment = {
+  ...rawServerEnvironment,
+  configValueAtom: webConfigValueAtom,
+  hostPressureValueAtom: webHostPressureValueAtom,
+};
 export const environmentUpdateStatesAtom = environmentAtomList(
   "web-environment-update-states",
   serverEnvironment.updateStateAtom,
@@ -47,43 +95,12 @@ export const environmentServerConfigsAtom = createEnvironmentServerConfigsAtom({
   serverConfigValueAtom: serverEnvironment.configValueAtom,
 });
 
-interface PrimaryServerState {
-  readonly config: ServerConfig | null;
-  readonly latestEvent: ServerConfigStreamEvent | null;
-  readonly welcome: ServerLifecycleWelcomePayload | null;
-}
-
 export const EMPTY_SERVER_PROVIDERS: ReadonlyArray<ServerProvider> = [];
-const EMPTY_PRIMARY_SERVER_STATE: PrimaryServerState = {
-  config: null,
-  latestEvent: null,
-  welcome: null,
-};
 
-const primaryServerStateAtom = Atom.make((get): PrimaryServerState => {
+export const primaryServerConfigAtom = Atom.make((get): ServerConfig | null => {
   const environmentId = get(primaryEnvironmentIdAtom);
-  if (environmentId === null) {
-    return EMPTY_PRIMARY_SERVER_STATE;
-  }
-
-  const target = { environmentId, input: {} };
-  const configProjection = AsyncResult.getOrElse(
-    get(serverEnvironment.configProjection(target)),
-    () => null,
-  );
-  const welcome = AsyncResult.getOrElse(get(serverEnvironment.welcome(target)), () => null);
-
-  return {
-    config: get(serverEnvironment.configValueAtom(environmentId)),
-    // A cached snapshot can carry keybinding issues the user fixed while the app was closed.
-    latestEvent: configProjection?.source === "live" ? configProjection.latestEvent : null,
-    welcome,
-  };
-}).pipe(Atom.withLabel("web-primary-server-state"));
-
-export const primaryServerConfigAtom = Atom.make(
-  (get): ServerConfig | null => get(primaryServerStateAtom).config,
-).pipe(Atom.withLabel("web-primary-server-config"));
+  return environmentId === null ? null : get(serverEnvironment.configValueAtom(environmentId));
+}).pipe(Atom.withLabel("web-primary-server-config"));
 
 // The config cache can outlive the session and predate an opt-out.
 export const primaryRelayTracingAllowedAtom = Atom.make((get): boolean | null => {
@@ -93,13 +110,28 @@ export const primaryRelayTracingAllowedAtom = Atom.make((get): boolean | null =>
   return config === null ? null : config.observability.relayTracingAllowed !== false;
 }).pipe(Atom.withLabel("web-primary-relay-tracing-allowed"));
 
-export const primaryServerConfigEventAtom = Atom.make(
-  (get): ServerConfigStreamEvent | null => get(primaryServerStateAtom).latestEvent,
-).pipe(Atom.withLabel("web-primary-server-config-event"));
+export const primaryServerConfigEventAtom = Atom.make((get): ServerConfigStreamEvent | null => {
+  const environmentId = get(primaryEnvironmentIdAtom);
+  if (environmentId === null) {
+    return null;
+  }
+  const configProjection = AsyncResult.getOrElse(
+    get(serverEnvironment.configProjection({ environmentId, input: {} })),
+    () => null,
+  );
+  // A cached snapshot can carry keybinding issues the user fixed while the app was closed.
+  return configProjection?.source === "live" ? configProjection.latestEvent : null;
+}).pipe(Atom.withLabel("web-primary-server-config-event"));
 
-export const primaryServerWelcomeAtom = Atom.make(
-  (get): ServerLifecycleWelcomePayload | null => get(primaryServerStateAtom).welcome,
-).pipe(Atom.withLabel("web-primary-server-welcome"));
+export const primaryServerWelcomeAtom = Atom.make((get): ServerLifecycleWelcomePayload | null => {
+  const environmentId = get(primaryEnvironmentIdAtom);
+  return environmentId === null
+    ? null
+    : AsyncResult.getOrElse(
+        get(serverEnvironment.welcome({ environmentId, input: {} })),
+        () => null,
+      );
+}).pipe(Atom.withLabel("web-primary-server-welcome"));
 
 export const primaryServerLegacyThreadMigrationAtom = Atom.make(
   (get): ServerLifecycleLegacyThreadMigrationPayload | null => {
