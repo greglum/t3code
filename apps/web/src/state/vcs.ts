@@ -2,6 +2,7 @@ import {
   createVcsActionManager,
   createVcsEnvironmentAtoms,
   createVcsStatusRevalidationAtomFamily,
+  createVcsStatusRevisionRefreshAtomFamily,
 } from "@t3tools/client-runtime/state/vcs";
 import * as Equal from "effect/Equal";
 import { AsyncResult, Atom } from "effect/reactivity";
@@ -54,4 +55,8 @@ export const vcsBranchRevalidation = createVcsStatusRevalidationAtomFamily({
   refreshStatus: vcsEnvironment.refreshBranch,
   subscribeWake: subscribeDocumentReturn,
   wakeDebounceMs: 250,
+});
+
+export const vcsStatusRevisionRefresh = createVcsStatusRevisionRefreshAtomFamily({
+  refreshLocalStatus: vcsEnvironment.refreshLocalStatusForPicker,
 });

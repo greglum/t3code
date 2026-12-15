@@ -532,6 +532,12 @@ export function createVcsEnvironmentAtoms<R, E>(
     refreshLocalStatusForPicker: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:vcs:refresh-local-status-for-picker",
       tag: WS_METHODS.vcsRefreshStatus,
+      scheduler: vcsCommandScheduler,
+      concurrency: {
+        mode: "latest",
+        key: ({ environmentId, input }) =>
+          JSON.stringify([environmentId, input.cwd, input.omitResult ?? true]),
+      },
       execute: (input: { readonly cwd: string; readonly omitResult?: boolean }) =>
         requestGuarded(WS_METHODS.vcsRefreshStatus, {
           cwd: input.cwd,

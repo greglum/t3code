@@ -37,7 +37,12 @@ import type { WsRpcProtocolClient } from "../rpc/protocol.ts";
 import type { RpcSession } from "../rpc/session.ts";
 import { createGitEnvironmentAtoms } from "./git.ts";
 
-import { createVcsEnvironmentAtoms, makeCachedVcsRefsChanges, resolveQuickAction } from "./vcs.ts";
+import {
+  createVcsEnvironmentAtoms,
+  createVcsStatusRevisionRefreshAtomFamily,
+  makeCachedVcsRefsChanges,
+  resolveQuickAction,
+} from "./vcs.ts";
 import { invalidateVcsRefs, vcsRefsCacheStateAtom } from "./vcsRefInvalidation.ts";
 
 const TARGET = new PrimaryConnectionTarget({
@@ -745,6 +750,37 @@ describe("cached VCS refs", () => {
 });
 
 describe("shared VCS status streams", () => {
+  const makeStatusTestRuntime = (client: WsRpcProtocolClient) =>
+    Effect.gen(function* () {
+      const supervisor = EnvironmentSupervisor.EnvironmentSupervisor.of({
+        target: TARGET,
+        state: yield* SubscriptionRef.make(CONNECTED_CONNECTION_STATE),
+        session: yield* SubscriptionRef.make(Option.some(session(client))),
+        prepared: yield* SubscriptionRef.make(Option.none<PreparedConnection>()),
+        connect: Effect.void,
+        disconnect: Effect.void,
+        retryNow: Effect.void,
+      } satisfies EnvironmentSupervisor.EnvironmentSupervisor["Service"]);
+      const followStream: EnvironmentRegistry.EnvironmentRegistry["Service"]["followStream"] = (
+        _environmentId,
+        stream,
+      ) => Stream.provideService(stream, EnvironmentSupervisor.EnvironmentSupervisor, supervisor);
+      const run: EnvironmentRegistry.EnvironmentRegistry["Service"]["run"] = (
+        _environmentId,
+        effect,
+      ) => Effect.provideService(effect, EnvironmentSupervisor.EnvironmentSupervisor, supervisor);
+      const environmentRegistry = EnvironmentRegistry.EnvironmentRegistry.of({
+        followStream,
+        run,
+      } as unknown as EnvironmentRegistry.EnvironmentRegistry["Service"]);
+      return Atom.runtime(
+        Layer.merge(
+          Layer.succeed(EnvironmentRegistry.EnvironmentRegistry, environmentRegistry),
+          Layer.succeed(Persistence.EnvironmentCacheStore, cacheWithRefs(Option.none())),
+        ),
+      );
+    });
+
   it.effect(
     "hands off between local-only, full, and full-files status streams with at most one live subscription",
     () =>
@@ -778,28 +814,7 @@ describe("shared VCS status streams", () => {
               }),
             ),
         } as unknown as WsRpcProtocolClient;
-        const supervisor = EnvironmentSupervisor.EnvironmentSupervisor.of({
-          target: TARGET,
-          state: yield* SubscriptionRef.make(CONNECTED_CONNECTION_STATE),
-          session: yield* SubscriptionRef.make(Option.some(session(client))),
-          prepared: yield* SubscriptionRef.make(Option.none<PreparedConnection>()),
-          connect: Effect.void,
-          disconnect: Effect.void,
-          retryNow: Effect.void,
-        } satisfies EnvironmentSupervisor.EnvironmentSupervisor["Service"]);
-        const followStream: EnvironmentRegistry.EnvironmentRegistry["Service"]["followStream"] = (
-          _environmentId,
-          stream,
-        ) => Stream.provideService(stream, EnvironmentSupervisor.EnvironmentSupervisor, supervisor);
-        const environmentRegistry = EnvironmentRegistry.EnvironmentRegistry.of({
-          followStream,
-        } as unknown as EnvironmentRegistry.EnvironmentRegistry["Service"]);
-        const runtime = Atom.runtime(
-          Layer.merge(
-            Layer.succeed(EnvironmentRegistry.EnvironmentRegistry, environmentRegistry),
-            Layer.succeed(Persistence.EnvironmentCacheStore, cacheWithRefs(Option.none())),
-          ),
-        );
+        const runtime = yield* makeStatusTestRuntime(client);
         const atoms = createVcsEnvironmentAtoms(runtime);
         const registry = yield* Effect.acquireRelease(
           Effect.sync(() =>
@@ -1015,6 +1030,100 @@ describe("shared VCS status streams", () => {
         ]);
         expect(liveStreams).toBe(1);
         expect(maxLiveStreams).toBe(1);
+      }),
+  );
+
+  it.effect(
+    "keeps subscribeVcsStatus at 1 open across revision bumps while coalescing in-place local refreshes",
+    () =>
+      Effect.gen(function* () {
+        const subscriptions: VcsStatusSubscriptionInput[] = [];
+        const subscribed = yield* Queue.unbounded<string>();
+        const refreshes: Array<{ cwd: string; localOnly?: boolean; omitResult?: boolean }> = [];
+        let liveStreams = 0;
+        const [firstRefreshStarted, releaseFirstRefresh, followUpFinished] = [
+          yield* Deferred.make<void>(),
+          yield* Deferred.make<void>(),
+          yield* Deferred.make<void>(),
+        ];
+        const streamEvents = yield* Queue.unbounded<VcsStatusStreamEvent>();
+        const client = {
+          [WS_METHODS.subscribeVcsStatus]: (input: VcsStatusSubscriptionInput) =>
+            Stream.unwrap(
+              Effect.sync(() => {
+                subscriptions.push(input);
+                liveStreams += 1;
+                Queue.offerUnsafe(subscribed, input.cwd);
+                return Stream.fromQueue(streamEvents).pipe(
+                  Stream.ensuring(Effect.sync(() => void (liveStreams -= 1))),
+                );
+              }),
+            ),
+          [WS_METHODS.vcsRefreshStatus]: (input: {
+            cwd: string;
+            localOnly?: boolean;
+            omitResult?: boolean;
+          }) =>
+            Effect.gen(function* () {
+              refreshes.push(input);
+              if (input.omitResult === false) return status();
+              const omittedCalls = refreshes.filter((r) => r.omitResult !== false).length;
+              if (omittedCalls === 1) {
+                yield* Deferred.succeed(firstRefreshStarted, undefined);
+                yield* Deferred.await(releaseFirstRefresh);
+              } else if (omittedCalls === 2) {
+                yield* Deferred.succeed(followUpFinished, undefined);
+              }
+              return { omitted: true as const };
+            }),
+        } as unknown as WsRpcProtocolClient;
+        const runtime = yield* makeStatusTestRuntime(client);
+        const atoms = createVcsEnvironmentAtoms(runtime);
+        const revisionRefresh = createVcsStatusRevisionRefreshAtomFamily({
+          refreshLocalStatus: atoms.refreshLocalStatusForPicker,
+        });
+        const registry = yield* Effect.acquireRelease(Effect.sync(AtomRegistry.make), (r) =>
+          Effect.sync(() => r.dispose()),
+        );
+        const bump = (cwd: string, revision: string, pending = false) =>
+          registry.mount(
+            revisionRefresh({ environmentId: TARGET.environmentId, cwd, revision, pending }),
+          )();
+        const unmountStatus = registry.mount(
+          atoms.status({ environmentId: TARGET.environmentId, input: { cwd: "/repo" } }),
+        );
+        yield* Effect.addFinalizer(() => Effect.sync(unmountStatus));
+        expect(yield* Queue.take(subscribed)).toBe("/repo");
+        bump("/repo", "visit:1", true);
+        bump("/repo", "visit:1", false);
+        bump("/repo", "tool-1");
+        yield* Deferred.await(firstRefreshStarted);
+        for (const rev of ["tool-2", "tool-3", "tool-4", "tool-5"]) bump("/repo", rev);
+        const fullResult = yield* atoms.refreshLocalStatusForPicker.run(registry, {
+          environmentId: TARGET.environmentId,
+          input: { cwd: "/repo", omitResult: false },
+        });
+        expect("omitted" in fullResult).toBe(false);
+        yield* Deferred.succeed(releaseFirstRefresh, undefined);
+        yield* Deferred.await(followUpFinished);
+        expect(subscriptions).toEqual([{ cwd: "/repo", omitWorkingTreeFiles: true }]);
+        expect(liveStreams).toBe(1);
+        expect(refreshes).toEqual([
+          { cwd: "/repo", localOnly: true, omitResult: true },
+          { cwd: "/repo", localOnly: true, omitResult: false },
+          { cwd: "/repo", localOnly: true, omitResult: true },
+        ]);
+        const unmountOther = registry.mount(
+          atoms.status({ environmentId: TARGET.environmentId, input: { cwd: "/other" } }),
+        );
+        yield* Effect.addFinalizer(() => Effect.sync(unmountOther));
+        expect(yield* Queue.take(subscribed)).toBe("/other");
+        bump("/other", "other-1");
+        expect(subscriptions).toEqual([
+          { cwd: "/repo", omitWorkingTreeFiles: true },
+          { cwd: "/other", omitWorkingTreeFiles: true },
+        ]);
+        expect(refreshes).toHaveLength(3);
       }),
   );
 });

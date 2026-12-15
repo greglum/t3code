@@ -9,6 +9,7 @@ vi.mock("@t3tools/client-runtime/state/vcs", () => ({
   createVcsActionManager: () => ({}),
   createVcsEnvironmentAtoms: () => ({}),
   createVcsStatusRevalidationAtomFamily: () => () => null,
+  createVcsStatusRevisionRefreshAtomFamily: () => () => null,
 }));
 
 const status = (changes: Partial<VcsStatusResult> = {}) =>
