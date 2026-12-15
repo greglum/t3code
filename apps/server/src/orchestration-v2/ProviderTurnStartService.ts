@@ -1490,11 +1490,16 @@ export const layer: Layer.Layer<
             .pipe(Effect.orElseSucceed(() => ({ checkpoints: [] }))),
       );
       // Opening a session does not prompt the provider, so the workspace is still unchanged.
+      // Only main-checkout threads reuse policy folders; task-folder worktrees carry repositoryPath
+      // outside ProviderAdapterRuntimeWorkspace.
       const baseline = yield* runExecution.forkBaseline({
         appThread: projection.thread,
         run,
         checkpointScope,
         sourceOrdinalWithinScope,
+        ...(projection.thread.worktreePath === null
+          ? { workspaceFolders: resolvedRuntimePolicy.workspace?.folders ?? [] }
+          : {}),
       });
       const brokenNativeThread = providerThread.status === "error";
       // Opened without the broken native id, a session that was not live starts fresh.

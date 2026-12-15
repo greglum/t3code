@@ -192,12 +192,14 @@ export interface CheckpointServiceV2Shape {
     readonly rootScope: OrchestrationV2CheckpointScope;
     readonly projectId: ProjectId;
     readonly worktreePath: string | null;
+    readonly workspaceFolders?: ReadonlyArray<WorkspaceFolders.ThreadFolder> | undefined;
   }) => Effect.Effect<ReadonlyArray<OrchestrationV2CheckpointScope>>;
   /** As `repositoryScopes`, but null when the folders cannot be read: a rewind must not guess. */
   readonly repositoryScopesIfReadable: (input: {
     readonly rootScope: OrchestrationV2CheckpointScope;
     readonly projectId: ProjectId;
     readonly worktreePath: string | null;
+    readonly workspaceFolders?: ReadonlyArray<WorkspaceFolders.ThreadFolder> | undefined;
   }) => Effect.Effect<ReadonlyArray<OrchestrationV2CheckpointScope> | null>;
   readonly nestedScopePaths: (
     scopes: ReadonlyArray<Pick<OrchestrationV2CheckpointScope, "id" | "cwd">>,
@@ -213,6 +215,7 @@ export interface CheckpointServiceV2Shape {
      * the budget has no baseline this turn.
      */
     readonly thread?: Pick<OrchestrationV2AppThread, "projectId" | "worktreePath">;
+    readonly workspaceFolders?: ReadonlyArray<WorkspaceFolders.ThreadFolder> | undefined;
   }) => Effect.Effect<void, CheckpointServiceV2Error>;
   readonly materializeBaselineCheckpoint: (input: {
     readonly scope: OrchestrationV2CheckpointScope;
@@ -1065,13 +1068,14 @@ export const layer: Layer.Layer<
     const repositoryScopesIfReadable: CheckpointServiceV2Shape["repositoryScopesIfReadable"] =
       Effect.fn("CheckpointService.repositoryScopes")(
         function* (input) {
-          const workspace = yield* workspaceFolders.forThread(input);
+          const folders =
+            input.workspaceFolders ?? (yield* workspaceFolders.forThread(input)).folders;
           const submodules = yield* workspaceFolders.submodules({
             ...input,
-            folders: workspace.folders,
+            folders,
           });
           return yield* Effect.forEach(
-            [...workspace.folders.filter((folder) => folder.isGitRepository), ...submodules],
+            [...folders.filter((folder) => folder.isGitRepository), ...submodules],
             (folder) =>
               idAllocator.allocate
                 .checkpointScope({
@@ -1286,7 +1290,11 @@ export const layer: Layer.Layer<
       const repositories =
         input.thread === undefined
           ? []
-          : yield* repositoryScopes({ rootScope: input.scope, ...input.thread });
+          : yield* repositoryScopes({
+              rootScope: input.scope,
+              ...input.thread,
+              workspaceFolders: input.workspaceFolders,
+            });
       if (repositories.length === 0) {
         return yield* captureScopeBaseline({ ...input, excludePaths: undefined });
       }
