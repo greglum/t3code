@@ -47,6 +47,7 @@ import { FetchHttpClient } from "effect/http";
 import { APP_VERSION } from "../branding";
 import { readDesktopPrimaryBearerToken } from "../environments/primary/desktopAuth";
 import * as PrimaryEnvironmentHttpLayer from "../environments/primary/httpLayer";
+import { rememberPrimaryDescriptor, takePrimaryDescriptor } from "./primaryDescriptorHandoff";
 import {
   readPrimaryEnvironmentTarget,
   type PrimaryEnvironmentTarget,
@@ -465,6 +466,7 @@ const layerCapabilities = Layer.effectContext(
             ),
           }),
       }).pipe(Effect.map(Option.fromNullishOr)),
+      takeCheckedDescriptor: takePrimaryDescriptor,
     });
     const ssh = ClientCapabilities.SshEnvironmentGateway.of({
       provision: Effect.fn("web.connectionPlatform.ssh.provision")(
@@ -517,7 +519,7 @@ const layerCapabilities = Layer.effectContext(
   }),
 );
 
-const loadPrimaryConnectionRegistration = Effect.fn(
+export const loadPrimaryConnectionRegistration = Effect.fn(
   "web.connectionPlatform.loadPrimaryConnectionRegistration",
 )(function* (resolved: PrimaryEnvironmentTarget) {
   const descriptor = yield* fetchRemoteEnvironmentDescriptor({
@@ -526,6 +528,7 @@ const loadPrimaryConnectionRegistration = Effect.fn(
     Effect.provide(PrimaryEnvironmentHttpLayer.layer),
     Effect.mapError(mapRemoteEnvironmentError),
   );
+  yield* rememberPrimaryDescriptor(resolved.target.httpBaseUrl, descriptor);
   return new PrimaryConnectionRegistration({
     target: new PrimaryConnectionTarget({
       environmentId: descriptor.environmentId,
