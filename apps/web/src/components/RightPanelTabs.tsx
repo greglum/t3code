@@ -1,11 +1,11 @@
-import { msg, T, useGT, useMessages } from "gt-react";
+import { mSource, msg, T, useGT, useMessages } from "gt-react";
 import { contextMenuSourceOf } from "../contextMenuSource";
 import {
   preloadPullRequestDetailPanel,
   preloadRightPanelSurface,
   preloadThreadPullRequestsPanel,
 } from "./chat/rightPanelSurfacePreload";
-import { m, type MessageResolver } from "../i18n/messages";
+import type { MessageResolver } from "../i18n/messages";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
   threadRuntimeIsActive,
@@ -122,7 +122,7 @@ import { dispatchPreviewAction } from "./preview/previewActionBus";
 import { preventThumbButtonFocus, takeThumbButtonNavigation } from "./preview/thumbButtons";
 import { PierreEntryIcon } from "./chat/PierreEntryIcon";
 import { resolvePullRequestState } from "./pullRequest/pullRequestPresentation";
-import { resolvePullRequestReferenceHost } from "./pullRequest/pullRequestDetail.logic";
+import { resolvePullRequestReferenceHost } from "./pullRequest/pullRequestDetailSnapshot";
 import { PullRequestGlyph } from "~/components/pullRequest/pullRequestIcons";
 import { observeResize } from "~/lib/observeResize";
 import { isElementOfAnyWindow, useOwnerWindow } from "~/lib/ownerWindow";
@@ -291,7 +291,7 @@ function tabMuteMenuItem(
     overlay: DesktopPreviewOverlay | null;
     canResolveRuntimeTabId: boolean;
   },
-  resolve: MessageResolver = m,
+  resolve: MessageResolver = mSource,
 ): { label: string; disabled: boolean } {
   const muted = input.overlay?.audioMuted ?? false;
   return {
@@ -656,7 +656,7 @@ function surfaceTitle(
   surface: RightPanelSurface,
   sessions: Readonly<Record<string, PreviewSessionSnapshot>>,
   terminalLabelsById: ReadonlyMap<string, string>,
-  resolve: MessageResolver = m,
+  resolve: MessageResolver = mSource,
 ): string {
   switch (surface.kind) {
     case "diff":
@@ -899,6 +899,7 @@ function PullRequestSurfaceIcon({
   environmentId: EnvironmentId | null;
   seed: PullRequestTabStatusSeed | undefined;
 }) {
+  const m = useMessages();
   const resolvedEnvironmentId =
     (surface.environmentId as EnvironmentId | undefined) ?? environmentId;
   const projects = useProjects();
@@ -944,10 +945,13 @@ function PullRequestSurfaceIcon({
   if (status === null) {
     return <PullRequestGlyph.pullRequest className="size-3 shrink-0 text-muted-foreground" />;
   }
-  const presentation = resolvePullRequestState({
-    state: status.state,
-    isDraft: status.isDraft ?? seed?.isDraft ?? false,
-  });
+  const presentation = resolvePullRequestState(
+    {
+      state: status.state,
+      isDraft: status.isDraft ?? seed?.isDraft ?? false,
+    },
+    m,
+  );
   return <presentation.Icon className={cn("size-3 shrink-0", presentation.toneClassName)} />;
 }
 

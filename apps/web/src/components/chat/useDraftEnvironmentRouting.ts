@@ -1,6 +1,6 @@
-import { msg, useGT } from "gt-react";
+import { useMessages, msg, useGT } from "gt-react";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
-import { m } from "~/i18n/messages";
+
 import { useLoadBalancedEnvironment } from "../../hooks/useLoadBalancedEnvironment";
 import { useLogicalProjectEnvironments } from "../../hooks/useLogicalProjectEnvironments";
 import { useScratchProject } from "../../hooks/useScratchProject";
@@ -46,7 +46,7 @@ import { trackPendingWorkspaceDefault } from "../../lib/draftWorkspaceDefaults";
 import { vcsEnvironment } from "../../state/vcs";
 import { resolveDefaultWorktreeBaseBranch } from "../BranchToolbar.logic";
 import { seedDraftModelSelection } from "../../lib/seedDraftModelSelection";
-import { draftFanoutSelectionsAtom } from "./chatViewSend";
+import { draftFanoutSelectionsAtom } from "./draftFanoutSelectionsAtom";
 
 interface DraftEnvironmentRoutingInput {
   readonly draftId: DraftId | null;
@@ -106,6 +106,7 @@ function changesProject(draft: DraftSessionState, projectRef: ScopedProjectRef) 
  * target machine prepares one, and the playbook link follows.
  */
 export function useDraftEnvironmentRouting(input: DraftEnvironmentRoutingInput) {
+  const m = useMessages();
   const gt = useGT();
   const {
     draftId,
@@ -281,13 +282,16 @@ export function useDraftEnvironmentRouting(input: DraftEnvironmentRoutingInput) 
       if (!target?.projectId) {
         toastManager.add({
           type: "warning",
-          ...loadBalancingSendWarning({
-            pending: false,
-            threadContexts: referencedThreadContexts,
-            candidateEnvironmentIds: loadBalancingCandidates,
-            draftEnvironmentId,
-            linkedEnvironments,
-          }),
+          ...loadBalancingSendWarning(
+            {
+              pending: false,
+              threadContexts: referencedThreadContexts,
+              candidateEnvironmentIds: loadBalancingCandidates,
+              draftEnvironmentId,
+              linkedEnvironments,
+            },
+            m,
+          ),
         });
         return false;
       }

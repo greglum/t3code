@@ -54,9 +54,9 @@ import {
   visibleThreadPullRequests,
 } from "@t3tools/client-runtime/thread-pull-requests";
 
-import { msg, select } from "gt-react";
+import { type M, mSource, msg, select } from "gt-react";
 
-import { m, type MessageResolver } from "~/i18n/messages";
+import type { MessageResolver } from "~/i18n/messages";
 import { inferReviewCommentFenceLanguage, type ReviewCommentContext } from "~/reviewCommentContext";
 
 import { changeRequestTermKind } from "./changeRequestTerm";
@@ -251,7 +251,10 @@ export function threadPullRequestPanelTarget(thread: {
   return thread.linkedPullRequest ?? thread.branchPullRequest ?? null;
 }
 
-export function pullRequestHandoffLabels(inThisThread: boolean, resolve: MessageResolver = m) {
+export function pullRequestHandoffLabels(
+  inThisThread: boolean,
+  resolve: MessageResolver = mSource,
+) {
   // Beside a composer a remark's Fix shares its header with Add to chat.
   return inThisThread
     ? {
@@ -335,7 +338,7 @@ export function classifyPullRequestChecks(
 
 export function describePullRequestChecks(
   checks: ReadonlyArray<PullRequestCheck>,
-  resolve: MessageResolver = m,
+  resolve: MessageResolver = mSource,
 ): string {
   if (checks.length === 0) return resolve(msg("No checks reported"));
   const failed = checks.filter(
@@ -878,7 +881,7 @@ export function buildPullRequestTimeline(
     "provider" | "createdAt" | "author" | "commits" | "comments" | "mergedAt" | "closedAt"
   > &
     Partial<Pick<PullRequestDetailView, "reviewThreads" | "overviewThreads">>,
-  resolve: MessageResolver = m,
+  resolve: MessageResolver = mSource,
 ): ReadonlyArray<PullRequestTimelineEvent> {
   const term = changeRequestTermKind(sourceControlClients.get(detail.provider).changeRequest);
   return [
@@ -1440,11 +1443,17 @@ function remarkText(remark: string, review: ReadonlyArray<string>): string {
     COMPOSER_CONTEXT_REVIEW_TEXT_MAX_CHARS - after.length - 200,
   );
   if (remark.length <= room) return `${remark}\n\n${after}`;
-  let end = room;
-  const last = remark.charCodeAt(end - 1);
-  if (last >= 0xd800 && last <= 0xdbff) end -= 1;
-  const omitted = remark.length - end;
-  return `${remark.slice(0, end)}\n… ${omitted} more characters of the review summary are omitted; read it at the review link.\n\n${after}`;
+  // Cut on a whole grapheme, so a flag or joined emoji at the cut is not left in half.
+  const characters = Array.from(remark);
+  let end = 0;
+  for (let units = 0; end < characters.length; end++) {
+    units += characters[end]!.length;
+    if (units > room) break;
+  }
+  end = graphemeCutIndex(characters, end);
+  const kept = trimCutPrefix(characters.slice(0, end).join(""), characters[end] ?? "");
+  const omitted = remark.length - kept.length;
+  return `${kept}\n… ${omitted} more characters of the review summary are omitted; read it at the review link.\n\n${after}`;
 }
 
 /** A GitHub review summary's link and the line comments it posted, which live in other threads. */
@@ -1666,7 +1675,7 @@ export function readableFailure(failure: unknown, hint: string): string {
 
 const isGitCommandError = Schema.is(GitCommandError);
 
-export function checkoutFailureDescription(failure: unknown): string {
+export function checkoutFailureDescription(failure: unknown, m: M): string {
   const description = isGitCommandError(failure)
     ? failure.reason === undefined
       ? failure.detail
@@ -1733,111 +1742,6 @@ export function canDeletePullRequestBranch(
     detail.capabilities.actions.includes("delete-branch") &&
     detail.viewerPermissions.actions.includes("delete-branch")
   );
-}
-
-type SnapshotStorage = Pick<Storage, "getItem" | "setItem" | "removeItem">;
-
-export function resolvePullRequestReferenceHost(
-  reference: PullRequestRef,
-  identity: RepositoryIdentity | null | undefined,
-): PullRequestRef {
-  if (reference.host !== undefined || !identity?.provider) return reference;
-  const host = sourceControlClients.get(identity.provider).checkoutChangeRequestHost(identity);
-  return host === null ? reference : { ...reference, host };
-}
-
-interface PullRequestDetailSnapshotRef {
-  readonly host?: string | undefined;
-  readonly projectId: string;
-  readonly repository: string;
-  readonly number: number;
-}
-
-const pullRequestDetailSnapshotKey = (
-  environmentId: string,
-  reference: PullRequestDetailSnapshotRef,
-) =>
-  reference.host
-    ? `t3.pullRequests.detail:${JSON.stringify([environmentId, reference.projectId, reference.host.toLowerCase(), reference.repository.toLowerCase(), reference.number])}`
-    : `t3.pullRequests.detail:${environmentId}:${reference.projectId}:${reference.repository}#${reference.number}`;
-
-const decodeDetailSnapshot = Schema.decodeUnknownOption(PullRequestDetail);
-
-export function readPullRequestDetailSnapshot(
-  storage: SnapshotStorage | undefined,
-  environmentId: string,
-  reference: PullRequestDetailSnapshotRef,
-): PullRequestDetail | null {
-  try {
-    const raw =
-      storage?.getItem(pullRequestDetailSnapshotKey(environmentId, reference)) ??
-      (reference.host === undefined
-        ? null
-        : storage?.getItem(
-            pullRequestDetailSnapshotKey(environmentId, { ...reference, host: undefined }),
-          ));
-    if (!raw) return null;
-    const decoded = decodeDetailSnapshot(JSON.parse(raw));
-    return decoded._tag === "Some"
-      ? resolveDisplayedPullRequestDetail({ live: null, cached: decoded.value, reference })
-      : null;
-  } catch {
-    return null;
-  }
-}
-
-const PULL_REQUEST_DETAIL_SNAPSHOT_INDEX_KEY = "t3.pullRequests.recentDetails";
-const PULL_REQUEST_DETAIL_SNAPSHOT_LIMIT = 20;
-
-function readPullRequestDetailSnapshotIndex(storage: SnapshotStorage): string[] {
-  try {
-    const keys: unknown = JSON.parse(
-      storage.getItem(PULL_REQUEST_DETAIL_SNAPSHOT_INDEX_KEY) ?? "[]",
-    );
-    return Array.isArray(keys) ? keys.filter((key): key is string => typeof key === "string") : [];
-  } catch {
-    return [];
-  }
-}
-
-export function writePullRequestDetailSnapshot(
-  storage: SnapshotStorage | undefined,
-  environmentId: string,
-  reference: PullRequestDetailSnapshotRef,
-  detail: PullRequestDetail,
-): void {
-  if (!storage) return;
-  try {
-    const key = pullRequestDetailSnapshotKey(environmentId, reference);
-    const recent = readPullRequestDetailSnapshotIndex(storage).filter((entry) => entry !== key);
-    recent.push(key);
-    for (const evicted of recent.splice(0, recent.length - PULL_REQUEST_DETAIL_SNAPSHOT_LIMIT)) {
-      storage.removeItem(evicted);
-    }
-    storage.setItem(PULL_REQUEST_DETAIL_SNAPSHOT_INDEX_KEY, JSON.stringify(recent));
-    storage.setItem(key, JSON.stringify(detail));
-  } catch {}
-}
-
-export function resolveDisplayedPullRequestDetail(input: {
-  readonly live: PullRequestDetail | null;
-  readonly cached: PullRequestDetail | null;
-  readonly reference: PullRequestDetailSnapshotRef;
-}): PullRequestDetail | null {
-  if (input.live !== null) return input.live;
-  if (
-    input.cached === null ||
-    input.cached.projectId !== input.reference.projectId ||
-    input.cached.repository.toLowerCase() !== input.reference.repository.toLowerCase() ||
-    input.cached.number !== input.reference.number
-  ) {
-    return null;
-  }
-  if (input.reference.host === undefined) return input.cached;
-  const link = sourceControlClients.parseChangeRequestUrl(input.cached.url)?.link;
-  return link !== undefined && (link.authority ?? link.host) === input.reference.host.toLowerCase()
-    ? input.cached
-    : null;
 }
 
 export type PullRequestActivityTab = "summary" | "guide" | "timeline" | "code";
