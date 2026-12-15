@@ -102,6 +102,48 @@ function withoutProviders(
     : next;
 }
 
+const CHECKED_AT_ONLY_KEYS = new Set(["usageLimits", "versionAdvisory"]);
+
+function sameIgnoringCheckedAt(previous: object, next: object, nested: boolean): boolean {
+  const before = previous as Record<string, unknown>;
+  const after = next as Record<string, unknown>;
+  const keys = Object.keys(after);
+  if (keys.length !== Object.keys(before).length) return false;
+  return keys.every((key) => {
+    if (key === "checkedAt") return key in before;
+    const left = before[key];
+    const right = after[key];
+    if (Object.is(left, right)) return true;
+    return (
+      !nested &&
+      CHECKED_AT_ONLY_KEYS.has(key) &&
+      typeof left === "object" &&
+      typeof right === "object" &&
+      left !== null &&
+      right !== null &&
+      sameIgnoringCheckedAt(left, right, true)
+    );
+  });
+}
+
+/** Ignores checkedAt; requires config projection to preserve unchanged nested references. */
+export function reuseProvidersIgnoringCheckedAt(
+  previous: ReadonlyArray<ServerProvider> | null,
+  next: ReadonlyArray<ServerProvider>,
+): ReadonlyArray<ServerProvider> {
+  if (previous === null) return next;
+  const previousById = new Map(previous.map((provider) => [provider.instanceId, provider]));
+  let same = previous.length === next.length;
+  const merged = next.map((provider, index) => {
+    const before = previousById.get(provider.instanceId);
+    const kept =
+      before !== undefined && sameIgnoringCheckedAt(before, provider, false) ? before : provider;
+    if (kept !== previous[index]) same = false;
+    return kept;
+  });
+  return same ? previous : merged;
+}
+
 export interface EnvironmentPresentationWithProviders extends Omit<
   EnvironmentPresentation,
   "serverConfig"
@@ -196,16 +238,19 @@ export function createEnvironmentPresentationAtoms<E>(input: {
   }).pipe(Atom.withLabel("environment-server-configs-without-providers"));
 
   const providersByEnvironmentAtom = Atom.make((get) => {
+    const previous = Option.getOrNull(
+      get.self<ReadonlyMap<EnvironmentId, ReadonlyArray<ServerProvider>>>(),
+    );
     const next = new Map<EnvironmentId, ReadonlyArray<ServerProvider>>();
     for (const environmentId of get(input.catalogValueAtom).entries.keys()) {
       const providers = get(input.serverConfigValueAtom(environmentId))?.providers;
       if (providers !== undefined) {
-        next.set(environmentId, providers);
+        next.set(
+          environmentId,
+          reuseProvidersIgnoringCheckedAt(previous?.get(environmentId) ?? null, providers),
+        );
       }
     }
-    const previous = Option.getOrNull(
-      get.self<ReadonlyMap<EnvironmentId, ReadonlyArray<ServerProvider>>>(),
-    );
     return previous !== null && mapsEqual(previous, next) ? previous : next;
   }).pipe(Atom.withLabel("environment-providers"));
 
