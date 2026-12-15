@@ -25,6 +25,7 @@ import * as Queue from "effect/Queue";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
+import * as Tracer from "effect/Tracer";
 
 import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
 import * as EventSink from "./EventSink.ts";
@@ -272,7 +273,49 @@ it.effect("controls and replies read only their exact durable targets", () =>
       ORDER BY ordinal ASC LIMIT 1`;
     assert.isTrue(queryPlan.some((row) => row.detail.includes("turn_items_node_ordinal_idx")));
 
-    const running = yield* store.getRunningTurnContext(threadId);
+    const tracedStatements: Array<string> = [];
+    const sqlTracer = Tracer.make({
+      span(options) {
+        const span = new Tracer.NativeSpan(options);
+        const end = span.end.bind(span);
+        span.end = (endTime, exit) => {
+          end(endTime, exit);
+          const query = span.attributes.get("db.query.text");
+          if (typeof query === "string") tracedStatements.push(query);
+        };
+        return span;
+      },
+    });
+    const running = yield* store.getRunningTurnContext(threadId).pipe(Effect.withTracer(sqlTracer));
+    assert.deepEqual(
+      yield* store.getHeldQueuedRuns(threadId).pipe(Effect.withTracer(sqlTracer)),
+      [],
+    );
+    assert.deepEqual(
+      yield* store
+        .getInheritedBackgroundTurnItems({
+          threadId,
+          currentProviderThreadId: providerThreadId,
+          currentRunOrdinal: 2,
+        })
+        .pipe(Effect.withTracer(sqlTracer)),
+      [],
+    );
+    for (const [needle, index] of [
+      ["status = 'running'", "orchestration_v2_projection_runs_thread_status_idx"],
+      ["status = 'queued'", "orchestration_v2_projection_runs_thread_status_idx"],
+      [
+        "orchestration_v2_projection_turn_items AS item",
+        "orchestration_v2_projection_turn_items_active_ordinal_idx",
+      ],
+    ] as const) {
+      const statement = tracedStatements.find((query) => query.includes(needle));
+      assert.isDefined(statement);
+      const plan = yield* sql.unsafe<{ readonly detail: string }>(
+        `EXPLAIN QUERY PLAN ${statement}`,
+      );
+      assert.isTrue(plan.some((row) => row.detail.includes(index)));
+    }
     assert.equal(running.run?.id, runId);
     assert.equal(running.providerThread?.id, providerThreadId);
     assert.equal(running.providerTurn?.id, providerTurnId);
@@ -449,5 +492,61 @@ it.effect("controls and replies read only their exact durable targets", () =>
         ),
       ),
     );
+
+    const basePt = events.find((event) => event.type === "provider-thread.updated")!;
+    const ownerNodeId = NodeId.make("node:owner-control-reads");
+    const nodeOwnedPt = ProviderThreadId.make("provider-thread:node-owned");
+    const subagentPt = ProviderThreadId.make("provider-thread:subagent");
+    const foreignPt = ProviderThreadId.make("provider-thread:foreign");
+    const otherThreadId = ThreadId.make("thread:other");
+    for (const [id, evThread, appThreadId, owner] of [
+      [nodeOwnedPt, threadId, null, ownerNodeId],
+      [subagentPt, threadId, null, null],
+      [foreignPt, otherThreadId, otherThreadId, null],
+    ] as const) {
+      yield* store.apply({
+        ...basePt,
+        id: EventId.make(`control:${id}`),
+        threadId: evThread,
+        payload: { ...basePt.payload, id, appThreadId, ownerNodeId: owner },
+      });
+    }
+    yield* sql`INSERT INTO orchestration_v2_projection_nodes
+      (node_id, thread_id, root_node_id, kind, status, payload_json)
+      VALUES (${ownerNodeId}, ${threadId}, ${nodeId}, 'subagent', 'running', '{}')`;
+    yield* sql`INSERT INTO orchestration_v2_projection_subagents
+      (subagent_id, thread_id, parent_node_id, provider, provider_thread_id, origin, status, updated_at, payload_json)
+      VALUES ('sub:control-reads', ${threadId}, ${nodeId}, 'codex', ${subagentPt}, 'app_owned', 'completed', ${DateTime.formatIso(now)}, '{}')`;
+    tracedStatements.length = 0;
+    yield* Effect.gen(function* () {
+      for (const [ptId, expected] of [
+        [providerThreadId, providerThreadId],
+        [nodeOwnedPt, nodeOwnedPt],
+        [subagentPt, subagentPt],
+        [foreignPt, undefined],
+      ] as const) {
+        const res = yield* store.getProviderControlContext(threadId, {
+          providerThreadId: ptId,
+          providerTurnId,
+        });
+        assert.equal(res.providerThread?.id, expected);
+      }
+    }).pipe(Effect.withTracer(sqlTracer));
+    const ownershipQuery = tracedStatements.find(
+      (q) =>
+        q.includes("FROM orchestration_v2_projection_provider_threads") &&
+        q.includes("orchestration_v2_projection_subagents"),
+    )!;
+    yield* sql.unsafe("ANALYZE");
+    const plan = (yield* sql.unsafe<{ readonly detail: string }>(
+      `EXPLAIN QUERY PLAN ${ownershipQuery}`,
+    )).map((row) => row.detail);
+    assert.isFalse(plan.some((d) => d.includes("LIST SUBQUERY") || d.includes("BLOOM FILTER")));
+    for (const seek of [
+      "sqlite_autoindex_orchestration_v2_projection_nodes_1 (node_id=?)",
+      "orchestration_v2_projection_subagents_provider_thread_idx (provider_thread_id=?)",
+    ]) {
+      assert.isTrue(plan.some((d) => d.includes(seek)));
+    }
   }).pipe(Effect.provide(Layer.fresh(layerPersistence))),
 );
