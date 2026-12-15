@@ -1,33 +1,24 @@
 import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentPresentation } from "@t3tools/client-runtime/connection";
+import { enabledEnvironmentIds } from "@t3tools/client-runtime/state/connections";
 import {
   createEnvironmentPresentationAtoms,
   createEnvironmentSummaryAtoms,
 } from "@t3tools/client-runtime/state/presentation";
-import type { EnvironmentId, HostPressure, ServerConfig } from "@t3tools/contracts";
+import type { EnvironmentId, HostPressure } from "@t3tools/contracts";
 import { isAgentMcpServerOff } from "@t3tools/shared/agentTools";
 import * as Option from "effect/Option";
 import { Atom } from "effect/reactivity";
 import { shallow } from "zustand/shallow";
 
 import { environmentCatalog } from "../connection/catalog";
-import { environmentServerConfigsAtom, serverEnvironment } from "./server";
+import { serverEnvironment } from "./server";
 import { expectsPrimaryEnvironment } from "./shell";
-
-const presentationConfigAtom = Atom.family((environmentId: EnvironmentId) =>
-  Atom.make((get) => {
-    const config = get(serverEnvironment.configValueAtom(environmentId));
-    if (config === null) return null;
-    const { hostPressure: _hostPressure, ...presentation } = config;
-    const previous = Option.getOrNull(get.self<Omit<ServerConfig, "hostPressure"> | null>());
-    return previous !== null && shallow(previous, presentation) ? previous : presentation;
-  }).pipe(Atom.withLabel(`web-environment-presentation-config:${environmentId}`)),
-);
 
 export const environmentPresentations = createEnvironmentPresentationAtoms({
   catalogValueAtom: environmentCatalog.catalogValueAtom,
   stateAtom: environmentCatalog.stateAtom,
-  serverConfigValueAtom: presentationConfigAtom,
+  serverConfigValueAtom: serverEnvironment.configValueAtom,
 });
 
 export const mcpFailuresByEnvironmentAtom = Atom.make((get) => {
@@ -57,11 +48,12 @@ export const mcpFailuresByEnvironmentAtom = Atom.make((get) => {
 
 export const hasMcpFailuresAtom = Atom.make((get) => get(mcpFailuresByEnvironmentAtom).length > 0);
 
-// Host telemetry replaces the config on every sample. Only pressure widgets read the samples.
+// Host telemetry updates on every sample. Only pressure widgets read the samples.
 export const environmentHostPressureAtom = Atom.make((get) => {
   const next = new Map<EnvironmentId, HostPressure>();
-  for (const [environmentId, config] of get(environmentServerConfigsAtom)) {
-    if (config.hostPressure !== undefined) next.set(environmentId, config.hostPressure);
+  for (const environmentId of enabledEnvironmentIds(get(environmentCatalog.catalogValueAtom))) {
+    const pressure = get(serverEnvironment.hostPressureValueAtom(environmentId));
+    if (pressure !== undefined) next.set(environmentId, pressure);
   }
   const previous = Option.getOrNull(get.self<ReadonlyMap<EnvironmentId, HostPressure>>());
   return previous !== null && shallow(previous, next) ? previous : next;

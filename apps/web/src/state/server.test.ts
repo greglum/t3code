@@ -4,7 +4,14 @@ import {
   RelayConnectionTarget,
   type EnvironmentConnectionPhase,
 } from "@t3tools/client-runtime/connection";
-import { EnvironmentId, type KeybindingRule, type ServerConfig } from "@t3tools/contracts";
+import {
+  CALM_HOST_PRESSURE,
+  EnvironmentId,
+  ThreadId,
+  type HostPressure,
+  type KeybindingRule,
+  type ServerConfig,
+} from "@t3tools/contracts";
 import {
   DEFAULT_KEYBINDINGS,
   DEFAULT_RESOLVED_KEYBINDINGS,
@@ -14,17 +21,21 @@ import {
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
+import { environmentCatalog } from "../connection/catalog";
 import {
   shouldSubscribeEnvironmentThemes,
   WEB_SERVER_CONFIG_SUBSCRIPTION_OPTIONS,
 } from "../connection/runtime";
 import { resolveShortcutCommand } from "../keybindings";
+import { environmentHostPressureAtom } from "./presentation";
 import { primaryEnvironmentIdAtom } from "./primaryEnvironment";
 import {
   createProviderLastCheckedAtAtom,
   createShortcutKeybindingsAtom,
+  environmentServerConfigsAtom,
   latestProviderCheckedAt,
   primaryRelayTracingAllowedAtom,
+  primaryServerConfigAtom,
   providerManualRefreshStampAtom,
   serverEnvironment,
 } from "./server";
@@ -330,6 +341,109 @@ it("clears relay tracing permission when the primary session ends", () => {
   registry.set(sessionConfig, config([], false));
 
   expect(answers).toEqual([true, null, false]);
+});
+
+it("updates hostPressure atoms without notifying web config observers on hostPressure ticks", () => {
+  const baseConfig = {
+    ...config([], false),
+    settings: { defaultAutoPull: false },
+    environment: {
+      environmentId: PRIMARY,
+      label: "Local",
+      serverVersion: "0.0.30",
+      capabilities: { hostPressure: true },
+    },
+  } as unknown as ServerConfig;
+  const sessionConfig = Atom.make<ServerConfig | null>(baseConfig);
+  using _session = vi
+    .spyOn(environmentSession, "initialConfigValueAtom")
+    .mockReturnValue(sessionConfig);
+  const primaryTarget = new PrimaryConnectionTarget({
+    environmentId: PRIMARY,
+    label: "Local",
+    httpBaseUrl: "http://127.0.0.1:3773",
+    wsBaseUrl: "ws://127.0.0.1:3773",
+  });
+  const registry = AtomRegistry.make({
+    initialValues: [
+      [primaryEnvironmentIdAtom, PRIMARY],
+      [
+        environmentCatalog.catalogValueAtom,
+        {
+          isReady: true,
+          entries: new Map([[PRIMARY, { target: primaryTarget, enabled: true }]]),
+        },
+      ],
+      [
+        serverEnvironment.configProjection({ environmentId: PRIMARY, input: {} }),
+        AsyncResult.initial(),
+      ],
+    ],
+  });
+  registries.push(registry);
+
+  let configNotifications = 0;
+  let primaryConfigNotifications = 0;
+  let envConfigsNotifications = 0;
+  const pressures: Array<HostPressure | undefined> = [];
+  const pressureMaps: Array<ReadonlyMap<EnvironmentId, HostPressure>> = [];
+
+  registry.subscribe(serverEnvironment.configValueAtom(PRIMARY), () => {
+    configNotifications += 1;
+  });
+  registry.subscribe(primaryServerConfigAtom, () => {
+    primaryConfigNotifications += 1;
+  });
+  registry.subscribe(environmentServerConfigsAtom, () => {
+    envConfigsNotifications += 1;
+  });
+  registry.subscribe(serverEnvironment.hostPressureValueAtom(PRIMARY), (pressure) => {
+    pressures.push(pressure);
+  });
+  registry.subscribe(environmentHostPressureAtom, (map) => {
+    pressureMaps.push(map);
+  });
+
+  const initialConfig = registry.get(serverEnvironment.configValueAtom(PRIMARY));
+  expect(initialConfig?.hostPressure).toBeUndefined();
+
+  // Simulate 11 strained 5-second hostPressure samples followed by 1 calm clear.
+  const samples = Array.from({ length: 11 }, (_, index): HostPressure => ({
+    ...CALM_HOST_PRESSURE,
+    memory: "severe",
+    heaviestAgents: [
+      {
+        threadId: ThreadId.make("thread-1"),
+        agent: "codex",
+        memoryBytes: 4_000_000_000 + (index + 1) * 100_000_000,
+        cpuCores: 2,
+      },
+    ],
+  }));
+  for (const sample of samples) {
+    registry.set(sessionConfig, { ...baseConfig, hostPressure: sample });
+  }
+  registry.set(sessionConfig, { ...baseConfig });
+
+  expect(configNotifications).toBe(0);
+  expect(primaryConfigNotifications).toBe(0);
+  expect(envConfigsNotifications).toBe(0);
+  expect(pressures).toEqual([...samples, undefined]);
+  expect(pressureMaps).toHaveLength(12);
+  expect(pressureMaps[0]?.get(PRIMARY)).toEqual(samples[0]);
+  expect(pressureMaps[10]?.get(PRIMARY)).toEqual(samples[10]);
+  expect(pressureMaps[11]?.size).toBe(0);
+
+  // A real settings update still notifies every config observer and leaves pressure quiet.
+  const updatedSettings = { ...baseConfig.settings, defaultAutoPull: true };
+  registry.set(sessionConfig, { ...baseConfig, settings: updatedSettings });
+  expect(configNotifications).toBe(1);
+  expect(primaryConfigNotifications).toBe(1);
+  expect(envConfigsNotifications).toBe(1);
+  expect(pressures).toHaveLength(12);
+  expect(pressureMaps).toHaveLength(12);
+  expect(registry.get(serverEnvironment.configValueAtom(PRIMARY))).not.toBe(initialConfig);
+  expect(registry.get(serverEnvironment.configValueAtom(PRIMARY))?.hostPressure).toBeUndefined();
 });
 
 describe("web server config subscription options", () => {
