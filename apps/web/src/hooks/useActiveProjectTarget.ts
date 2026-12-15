@@ -1,9 +1,10 @@
-import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { EnvironmentId, ScopedThreadRef } from "@t3tools/contracts";
 
-import { useProjects } from "~/state/entities";
+import { useComposerDraftStore } from "~/composerDraftStore";
+import { useProject, useThreadWorkspace } from "~/state/entities";
 
-import { useHandleNewThread } from "./useHandleNewThread";
+import { useThreadRouteTarget } from "./useThreadRouteTarget";
 
 export interface ActiveProjectTarget {
   readonly environmentId: EnvironmentId;
@@ -13,24 +14,34 @@ export interface ActiveProjectTarget {
 }
 
 export function useActiveProjectTarget(): ActiveProjectTarget | null {
-  const { activeDraftThread, activeThread } = useHandleNewThread();
-  const projects = useProjects();
-  const thread = activeThread ?? activeDraftThread;
-  const threadId = activeThread?.id ?? activeDraftThread?.threadId;
-  const project = thread
-    ? projects.find(
-        (candidate) =>
-          candidate.environmentId === thread.environmentId && candidate.id === thread.projectId,
-      )
-    : null;
-  const cwd = thread?.worktreePath ?? project?.workspaceRoot;
+  const target = useThreadRouteTarget();
+  const serverRef = target?.kind === "server" ? target.threadRef : null;
+  const workspace = useThreadWorkspace(serverRef);
+  const draft = useComposerDraftStore((store) =>
+    workspace || !target
+      ? null
+      : target.kind === "server"
+        ? store.getDraftThreadByRef(target.threadRef)
+        : store.getDraftSession(target.draftId),
+  );
+  const threadRef =
+    workspace && serverRef
+      ? serverRef
+      : draft
+        ? scopeThreadRef(draft.environmentId, draft.threadId)
+        : null;
+  const projectId = workspace?.projectId ?? draft?.projectId ?? null;
+  const project = useProject(
+    threadRef && projectId ? scopeProjectRef(threadRef.environmentId, projectId) : null,
+  );
+  const cwd = (workspace ?? draft)?.worktreePath ?? project?.workspaceRoot;
 
-  if (!thread || !threadId || !project || !cwd) return null;
+  if (!threadRef || !project || !cwd) return null;
 
   return {
     environmentId: project.environmentId,
     cwd,
     projectName: project.title,
-    threadRef: scopeThreadRef(thread.environmentId, threadId),
+    threadRef,
   };
 }
