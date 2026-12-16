@@ -596,10 +596,11 @@ export function pendingRestartCancelledBackgroundWork(input: {
   if (input.run.providerThreadId === null || input.run.restartContinuationOfRunId !== undefined)
     return [];
   const providerThreadId = input.run.providerThreadId;
-  const sameThread = input.runs.filter((run) => run.providerThreadId === providerThreadId);
-  const sources = sameThread.filter(
+  const sources = input.runs.filter(
     (source) =>
-      (source.restartCancelledBackgroundWork?.length ?? 0) > 0 && runRanAfter(input.run, source),
+      source.providerThreadId === providerThreadId &&
+      (source.restartCancelledBackgroundWork?.length ?? 0) > 0 &&
+      runRanAfter(input.run, source),
   );
   // Threads whose server never restarted carry no notes; skip every other lookup for them.
   if (sources.length === 0) return [];
@@ -625,7 +626,8 @@ export function pendingRestartCancelledBackgroundWork(input: {
   let lookup: ContinuationLookup | undefined;
   // runRanAfter is a total order, so a source precedes some prompted run iff it precedes the latest one.
   let latestPrompted: OrchestrationV2Run | undefined;
-  for (const candidate of sameThread) {
+  for (const candidate of input.runs) {
+    if (candidate.providerThreadId !== providerThreadId) continue;
     if (
       candidate.id !== input.run.id &&
       candidate.activeAttemptId !== null &&
