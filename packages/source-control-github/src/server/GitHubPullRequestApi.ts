@@ -2814,16 +2814,16 @@ export const make = Effect.gen(function* () {
         return readableFirstPage();
       }
       return fullDiff(DIFF_MAX_OUTPUT_BYTES).pipe(
-        Effect.flatMap((response) =>
-          response.truncated
-            ? readableFirstPage()
-            : Effect.succeed({ patch: response.body, truncated: false, nextCursor: null }),
+        Effect.map((response) =>
+          response.truncated ? null : { patch: response.body, truncated: false, nextCursor: null },
         ),
-        // Above 300 changed files (or about 20,000 lines), GitHub returns 406; use the paged
-        // files API. That refusal also covers a single file's read, so none is offered.
+        // GitHub can refuse a large diff (406) or return 404 for a readable PR's diff.
+        // The files API can still work, but a withheld file needs that same whole diff.
         Effect.catchTags({
           GitHubApiResponseError: (error) => filesPage(1).pipe(Effect.mapError(() => error)),
+          GitHubApiNotFoundError: (error) => filesPage(1).pipe(Effect.mapError(() => error)),
         }),
+        Effect.filterOrElse((slice) => slice !== null, readableFirstPage),
       );
     }),
 

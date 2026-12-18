@@ -451,6 +451,11 @@ const diffRefused = new GitHubRequestPolicy.GitHubApiResponseError({
   operation: "getPullRequestDiff",
   status: 406,
 });
+const diffNotFound = new GitHubRequestPolicy.GitHubApiNotFoundError({
+  host: "github.com",
+  operation: "getPullRequestDiff",
+  account: "viewer",
+});
 
 function callAt(index: number): ApiCall {
   const call = mockedExecute.mock.calls[index];
@@ -2713,6 +2718,50 @@ layer("GitHubPullRequestApi.layer", (it) => {
     }),
   );
 
+  it.effect(
+    "reads available patches without offering withheld files when the diff returns 404",
+    () =>
+      Effect.gen(function* () {
+        const files = encodeJson([
+          { filename: "a.ts", status: "modified", patch: "@@ -1 +1 @@\n-old\n+new" },
+          { filename: "large.ts", status: "modified", additions: 5000, deletions: 1 },
+        ]);
+        mockedExecute.mockReturnValueOnce(Effect.fail(diffNotFound));
+        mockedExecute.mockReturnValueOnce(Effect.succeed(output(files)));
+        const cli = yield* GitHubPullRequestApi.GitHubPullRequestApi;
+
+        const diff = yield* cli.getPullRequestDiff(pullRequestInput);
+
+        expect(pathAt(1)).toBe("repos/acme/web/pulls/7/files?per_page=30&page=1");
+        expect(diff.patch).toContain("@@ -1 +1 @@\n-old\n+new");
+        expect(diff.omittedFileStats).toEqual([
+          { path: "large.ts", additions: 5000, deletions: 1 },
+        ]);
+        assert.isTrue(diff.truncated);
+        assert.isUndefined(diff.withheldFilesReadable);
+      }),
+  );
+
+  it.effect("keeps the original diff error when the files endpoint also returns 404", () =>
+    Effect.gen(function* () {
+      mockedExecute.mockReturnValueOnce(Effect.fail(diffNotFound));
+      mockedExecute.mockReturnValueOnce(
+        Effect.fail(
+          new GitHubRequestPolicy.GitHubApiNotFoundError({
+            host: "github.com",
+            operation: "getPullRequestDiff",
+          }),
+        ),
+      );
+      const cli = yield* GitHubPullRequestApi.GitHubPullRequestApi;
+
+      const error = yield* Effect.flip(cli.getPullRequestDiff(pullRequestInput));
+
+      expect(pathAt(1)).toBe("repos/acme/web/pulls/7/files?per_page=30&page=1");
+      expect(error).toBe(diffNotFound);
+    }),
+  );
+
   it.effect("cuts one withheld file out of GitHub's whole diff", () =>
     Effect.gen(function* () {
       const sdk = "diff --git a/patches/sdk.patch b/patches/sdk.patch\n@@ -1 +1 @@\n-old\n+new\n";
@@ -2737,6 +2786,10 @@ layer("GitHubPullRequestApi.layer", (it) => {
         cli.getPullRequestDiff({ ...ref, path: "patches/sdk.patch" }),
       );
       expect(error._tag).toBe("GitHubPullRequestReadError");
+
+      mockedExecute.mockReturnValueOnce(Effect.fail(diffNotFound));
+      const missing = yield* Effect.flip(cli.getPullRequestDiff({ ...ref, path: "b.js" }));
+      expect(missing).toBe(diffNotFound);
     }),
   );
 
