@@ -965,6 +965,7 @@ const make = Effect.gen(function* () {
       readonly context: SourceControlProviderContext;
     };
     const candidatesByKey = new Map<string, Candidate[]>();
+    const canResolveHost = new Map<SourceControlProviderKind, boolean>();
     for (const project of projects) {
       if (filter.projectId !== undefined && project.id !== filter.projectId) continue;
       const identity = project.repositoryIdentity;
@@ -975,10 +976,16 @@ const make = Effect.gen(function* () {
       )
         continue;
       if (identity.provider !== "unknown") {
-        const provider = yield* sourceControlProviders
-          .get(identity.provider)
-          .pipe(Effect.orElseSucceed(() => null));
-        if (provider?.resolveRemoteWebHost === undefined) continue;
+        let supported = canResolveHost.get(identity.provider);
+        if (supported === undefined) {
+          const provider = yield* sourceControlProviders
+            .get(identity.provider)
+            .pipe(Effect.orElseSucceed(() => null));
+          if (provider === null) continue;
+          supported = provider.resolveRemoteWebHost !== undefined;
+          canResolveHost.set(identity.provider, supported);
+        }
+        if (!supported) continue;
       }
       const host = sourceControlDefinitions.changeRequestHost(identity, "unknown");
       if (
