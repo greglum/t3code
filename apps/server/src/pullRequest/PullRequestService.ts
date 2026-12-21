@@ -1246,6 +1246,7 @@ const make = Effect.gen(function* () {
     const projectIdsByRepoKey = new Map<string, ProjectId[]>();
     const reposByProjectId = new Map<ProjectId, Array<IndexedProjectRepo>>();
     const seen = new Set<string>();
+    const providersByKind = new Map<SourceControlProviderKind, PullRequestProviderApi | null>();
     for (const project of expanded) {
       if (filter.projectId !== undefined && project.id !== filter.projectId) continue;
       if (filter.projectIds !== undefined && !filter.projectIds.includes(project.id)) continue;
@@ -1268,7 +1269,11 @@ const make = Effect.gen(function* () {
         if (projectIds === undefined) refinedProjectIdsByHost.set(host, [project.id]);
         else projectIds.push(project.id);
       }
-      const registered = yield* registry.get(kind);
+      let registered = providersByKind.get(kind);
+      if (registered === undefined) {
+        registered = yield* registry.get(kind);
+        providersByKind.set(kind, registered);
+      }
       const api = registered?.servesHost?.(host) === false ? null : registered;
       if (api !== null) {
         const roots = viewerRoots.get(host);
