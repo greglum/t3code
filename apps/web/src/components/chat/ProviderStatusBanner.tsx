@@ -17,6 +17,7 @@ import { welcomeGuidesInstance } from "../../onboarding/welcomePage.logic";
 import { formatProviderDriverKindLabel } from "../../providerModels";
 import { appAtomRegistry } from "../../rpc/atomRegistry";
 import { useEnvironments } from "../../state/environments";
+import { isAntigravitySignInUnchecked } from "../settings/providerStatus";
 import { serverEnvironment } from "../../state/server";
 import { useEnvironmentScope } from "../../state/session";
 import { useAtomCommand } from "../../state/use-atom-command";
@@ -45,12 +46,7 @@ export function getProviderStatusBannerKey(status: ServerProvider | null): strin
   }
   if (status.status === "ready") return null;
   // Antigravity validates credentials at session start; unknown restart auth is not failure.
-  if (
-    status.driver === "antigravity" &&
-    status.installed &&
-    status.status === "warning" &&
-    status.auth.status === "unknown"
-  ) {
+  if (isAntigravitySignInUnchecked(status)) {
     return null;
   }
   return [status.instanceId, status.status, status.auth.status, status.message ?? ""].join(

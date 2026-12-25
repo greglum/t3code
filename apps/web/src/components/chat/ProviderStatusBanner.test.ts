@@ -101,3 +101,32 @@ describe("welcomeSetupFor", () => {
     expect(welcomeSetupFor({ ...provider, setup: canSetUp })).toBe(null);
   });
 });
+
+describe("Antigravity unchecked sign-in banners", () => {
+  const { compatibilityAdvisory: _advisory, ...base } = provider;
+  const antigravityWarning: ServerProvider = {
+    ...base,
+    instanceId: ProviderInstanceId.make("antigravity"),
+    driver: ProviderDriverKind.make("antigravity"),
+    status: "warning",
+    auth: { status: "unknown" },
+    message: "Antigravity needs attention.",
+  };
+
+  it("hides the banner only for unchecked Google OAuth sign-in, not API key or Agent Platform warnings", () => {
+    for (const auth of [
+      { status: "unknown" },
+      { status: "unknown", type: "oauth-personal" },
+      { status: "unknown", type: "oauth-business" },
+    ] as const) {
+      expect(getProviderStatusBannerKey({ ...antigravityWarning, auth })).toBeNull();
+    }
+
+    for (const auth of [
+      { status: "unknown", type: "gemini-api-key" },
+      { status: "unknown", type: "agent-platform" },
+    ] as const) {
+      expect(getProviderStatusBannerKey({ ...antigravityWarning, auth })).not.toBeNull();
+    }
+  });
+});
