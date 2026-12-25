@@ -754,7 +754,8 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
       }),
     );
     yield* Effect.logDebug("startup phase: complete");
-    yield* flushCompileCache;
+    // Give the first client requests a head start before Node writes the cache synchronously.
+    yield* flushCompileCache.pipe(Effect.delay(Duration.millis(250)), Effect.forkScoped);
   }).pipe(
     Effect.withSpan("server.startup", {
       kind: "server",
