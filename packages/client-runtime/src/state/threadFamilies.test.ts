@@ -368,42 +368,61 @@ describe("createThreadFamilyAtoms", () => {
       const unmounted = { ...ref, threadId: ThreadId.make("unmounted") };
       expect(registry.get(families.hasOlderSubagentsAtom(unmounted))).toBe(false);
       expect(asked).toHaveLength(reads);
-      loadOlder();
-      expect(registry.get(older)).toMatchObject({ count: 1, status: "pending" });
-      yield* Queue.offer(
-        replies,
-        Effect.fail(new OrchestrationV2GetShellSnapshotError({ message: "read failed" })),
+
+      // A failed lookup says so, and mounting the family or loading more asks again.
+      const failed = Effect.fail(new OrchestrationV2GetShellSnapshotError({ message: "failed" }));
+      const childReads = families.childReadsAtom(TARGET.environmentId, parent.id);
+      const lookupAnswers = AtomRegistry.toStream(registry, childReads).pipe(
+        Stream.filter(({ status }) => status !== "pending"),
+        Stream.runHead,
       );
+      setChildren("deleted");
+      expect(registry.get(childReads).status).toBe("pending");
+      yield* Queue.offer(replies, failed);
+      yield* lookupAnswers;
+      expect(registry.get(childReads).status).toBe("failed");
+      families.mount(registry, TARGET.environmentId, parent.id)();
+      expect(registry.get(childReads).status).toBe("pending");
+      yield* Queue.offer(replies, failed);
+      yield* lookupAnswers;
+      loadOlder();
+      expect(registry.get(childReads).status).toBe("pending");
+      expect(registry.get(older)).toMatchObject({ count: 1, status: "pending" });
+      yield* Queue.offerAll(replies, [failed, failed]);
       yield* olderSettles;
+      yield* lookupAnswers;
+      expect(registry.get(childReads).status).toBe("failed");
       expect(registry.get(older)).toMatchObject({ count: 1, status: "failed" });
       expect(mergedIds()).toEqual(["parent", "idle-child"]);
       loadOlder();
-      yield* Queue.offer(
-        replies,
+      yield* Queue.offerAll(replies, [
+        failed,
         Effect.succeed({ snapshotSequence: 6, threads: [row("older-child")] }),
-      );
+      ]);
       yield* olderSettles;
+      yield* lookupAnswers;
+      // With every page read, a child in none of them is gone even if its lookup failed.
+      expect(registry.get(childReads).status).toBe("settled");
       expect(registry.get(older)).toMatchObject({ count: 0, status: "ready" });
       expect(registry.get(families.hasOlderSubagentsAtom(ref))).toBe(false);
       expect(mergedIds()).toEqual(["parent", "idle-child", "older-child"]);
 
       // A child the parent names but no page has comes by id, with its real status. Older
       // transcript pages name more children, and only those are asked for.
-      const childReads = families.childReadsAtom(TARGET.environmentId, parent.id);
       const childrenSettle = AtomRegistry.toStream(registry, childReads).pipe(
         Stream.filter(({ status }) => status === "settled"),
         Stream.runHead,
       );
-      setChildren("idle-child", "resumed", "deleted");
+      setChildren("idle-child", "resumed", "gone");
       expect(registry.get(childReads).status).toBe("pending");
       yield* Queue.offer(
         replies,
         Effect.succeed({ snapshotSequence: 6, threads: [row("resumed")] }),
       );
       yield* childrenSettle;
-      expect(asked.at(-1)?.threadIds).toEqual(["deleted", "resumed"]);
+      expect(asked.at(-1)?.threadIds).toEqual(["gone", "resumed"]);
       expect(mergedIds()).toEqual(["parent", "idle-child", "older-child", "resumed"]);
-      setChildren("oldest", "idle-child", "resumed", "deleted");
+      setChildren("oldest", "idle-child", "resumed", "gone");
       yield* Queue.offer(replies, Effect.succeed({ snapshotSequence: 6, threads: [] }));
       yield* childrenSettle;
       expect(asked.at(-1)?.threadIds).toEqual(["oldest"]);

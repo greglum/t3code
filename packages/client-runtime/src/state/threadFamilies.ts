@@ -72,6 +72,13 @@ export function threadFamilyRead(
   return AsyncResult.isSuccess(result) ? "settled" : "pending";
 }
 
+interface ChildReads {
+  readonly status: ThreadFamilyRead;
+  /** The lookups that failed, for the next retry. */
+  readonly failed: ReadonlyArray<ReadonlyArray<ThreadId>>;
+  readonly reads: ReadonlyArray<OrchestrationV2ThreadFamily>;
+}
+
 /** How many agents run in a thread, whichever turn or agent started them, as the Agents sheet counts. */
 export function createThreadActiveAgentCountAtom(input: {
   readonly subagentsSourceAtom: (
@@ -215,7 +222,10 @@ export function createThreadFamilyAtoms<R, ER, E>(
     registry: AtomRegistry.AtomRegistry,
     environmentId: EnvironmentId,
     threadId: ThreadId,
-  ) => refreshRead(registry, environmentId, firstPage(threadId));
+  ) => {
+    refreshRead(registry, environmentId, firstPage(threadId));
+    retryChildReads(registry, environmentId, threadId);
+  };
 
   // Mounts can precede the first list subscriber. A debug label on this long-lived
   // atom can retain the last merged snapshot through its captured stack.
@@ -279,6 +289,7 @@ export function createThreadFamilyAtoms<R, ER, E>(
     threadId: ThreadId,
   ) => {
     const key = familyKey(environmentId, threadId);
+    retryChildReads(registry, environmentId, threadId);
     const { status, next } = registry.get(familyPagesAtom(key));
     if (next === undefined || status === "pending") return;
     if (status === "failed") {
@@ -296,10 +307,11 @@ export function createThreadFamilyAtoms<R, ER, E>(
       readonly threadIds: ReadonlyArray<ThreadId>;
       readonly read: OrchestrationV2ThreadFamily | null;
     }> = [];
-    return Atom.make((get) => {
+    return Atom.make((get): ChildReads => {
       if (Option.isNone(get.self())) batches = [];
       let status: ThreadFamilyRead = "settled";
-      const pages = get(familyPagesAtom(key)).reads;
+      const failed: ReadonlyArray<ThreadId>[] = [];
+      const { reads: pages, status: pagesStatus } = get(familyPagesAtom(key));
       const resumed = get(resumedAtom(environmentId));
       if (pages?.[0]?.olderSubagents !== undefined && subagentsSourceAtom !== undefined) {
         const known = new Set(batches.flatMap(({ threadIds }) => threadIds));
@@ -313,7 +325,9 @@ export function createThreadFamilyAtoms<R, ER, E>(
         batches = [...batches, ...added.map((threadIds) => ({ threadIds, read: null }))].map(
           ({ threadIds, read }) => {
             const result = get(readFor(environmentId, { threadId, threadIds }));
-            if (threadFamilyRead(result) !== "settled") status = "pending";
+            const answer = threadFamilyRead(result);
+            if (answer === "pending") status = "pending";
+            if (answer === "failed") failed.push(threadIds);
             return {
               threadIds,
               read: selectEnvironmentQueryData(result) ?? (resumed ? read : null),
@@ -323,9 +337,21 @@ export function createThreadFamilyAtoms<R, ER, E>(
       } else if (!resumed) {
         batches = [];
       }
-      return { status, reads: batches.flatMap(({ read }) => (read === null ? [] : [read])) };
+      // With every page read, a child in none of them is gone whatever its own lookup said.
+      const allRead = pagesStatus === "ready" && pages?.at(-1)?.olderSubagents === undefined;
+      if (failed.length > 0 && !allRead) status = "failed";
+      const reads = batches.flatMap(({ read }) => (read === null ? [] : [read]));
+      return { status, failed, reads };
     }).pipe(Atom.withLabel(`environment-thread-family-children:${key}`));
   });
+  const retryChildReads = (
+    registry: AtomRegistry.AtomRegistry,
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+  ) => {
+    const { failed } = registry.get(childReadsAtom(familyKey(environmentId, threadId)));
+    for (const threadIds of failed) refreshRead(registry, environmentId, { threadId, threadIds });
+  };
 
   const familyRowsAtom = Atom.family((key: string) =>
     Atom.make((get) => {
@@ -376,6 +402,8 @@ export function createThreadFamilyAtoms<R, ER, E>(
     // Mounting again after a failure retries instead of keeping the failure until reconnect.
     if (threadFamilyRead(registry.get(familyAtom(key))) === "failed") {
       refresh(registry, environmentId, threadId);
+    } else {
+      retryChildReads(registry, environmentId, threadId);
     }
     return release;
   };

@@ -181,6 +181,8 @@ export default function SideThreadPane(props: {
     shell === null ? threadId : null,
   );
   useOpenThreadFamily(threadRef, bootstrapComplete && shell === null);
+  // The read above leaves out the parent's other subagents, which the parent's view needs.
+  useOpenThreadFamily(parentRef, bootstrapComplete && shell === null);
   const renderState = resolveThreadRouteRenderState({
     bootstrapComplete,
     serverThreadExists: shell !== null,
