@@ -100,8 +100,10 @@ import { windowsMountFor } from "../workspace/windowsDriveMount.ts";
 import { workspaceKey } from "../workspace/workspaceLease.ts";
 
 const CHECKPOINT_REFS_PREFIX_SLASH = `${CHECKPOINT_REFS_PREFIX}/`;
-// About 30,000 checkpoints. Each snapshot holds the whole file in memory.
-const PICKER_PACKED_REFS_MAX_BYTES = 4 * 1_048_576;
+// About 23,000 checkpoints. Each snapshot holds the whole file in memory.
+const PICKER_PACKED_REFS_MAX_BYTES = 3 * 1_048_576;
+// Lines outside the checkpoints are split on the event loop, twice per snapshot.
+const PICKER_VISIBLE_PACKED_REFS_MAX_CHARS = 1_048_576;
 
 function filterPrivateCheckpointRefs(stdout: string): string {
   if (!stdout.includes(CHECKPOINT_REFS_PREFIX_SLASH)) {
@@ -3704,6 +3706,9 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         return null;
       const common = layout.gitCommonDir;
       // Reftable, or from Git 2.54 a directory elsewhere, can hold refs these folders do not show.
+      const hostEnv = yield* HostProcess.Environment;
+      if (Object.keys(hostEnv).some((name) => name.toUpperCase() === "GIT_REFERENCE_BACKEND"))
+        return null;
       const config = yield* readBoundedMetadataFile(path.join(common, "config"), 1_048_576);
       if (config === null || /refstorage/i.test(config)) return null;
       const prefixes = new Set([
@@ -3718,10 +3723,12 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       const parents = ["refs", "refs/t3", "refs/t3/orchestration-v2"];
       for (const parent of parents) {
         const entries = yield* fileSystem
-          .readDirectory(path.join(common, parent))
+          .readDirectoryEntries(path.join(common, parent))
           .pipe(Effect.catchReason("PlatformError", "NotFound", () => Effect.succeed([])));
-        for (const name of entries) {
+        for (const { name, type } of entries) {
           const ref = parent + "/" + name;
+          // A ref can have exactly this name.
+          if (ref === CHECKPOINT_REFS_PREFIX && type !== "Directory") return null;
           if (parents.includes(ref) || ref === CHECKPOINT_REFS_PREFIX) continue;
           if (!isPlainRefComponent(name)) return null;
           prefixes.add(ref);
@@ -3742,10 +3749,12 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           ? packed.slice(0, packed.lastIndexOf("\n", first) + 1) +
             packed.slice(packed.indexOf("\n", last) + 1)
           : packed;
+      if (visible.length > PICKER_VISIBLE_PACKED_REFS_MAX_CHARS) return null;
+      let known = CHECKPOINT_REFS_PREFIX_SLASH;
       for (const line of visible.split("\n")) {
         if (!line || line.startsWith("#") || line.startsWith("^")) continue;
         const ref = line.slice(line.indexOf(" ") + 1);
-        if (ref.startsWith(CHECKPOINT_REFS_PREFIX_SLASH)) continue;
+        if (ref.startsWith(known) || ref.startsWith(CHECKPOINT_REFS_PREFIX_SLASH)) continue;
         // Match the same sibling as a loose ref. Asking Git for all of refs/t3 walks checkpoints.
         const parent = parents.findLast((dir) => ref.startsWith(dir + "/"));
         if (!parent) return null;
@@ -3754,6 +3763,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         const prefix = parent + "/" + name;
         if (parents.includes(prefix) || prefix === CHECKPOINT_REFS_PREFIX) return null;
         prefixes.add(prefix);
+        known = prefix + "/";
       }
       // A checkout with many custom namespaces can exceed the Windows command line limit.
       if ([...prefixes].join(" ").length > 16_384) return null;
