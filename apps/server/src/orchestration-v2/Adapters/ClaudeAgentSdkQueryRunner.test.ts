@@ -197,8 +197,35 @@ it.effect("resumes a session whose history exceeds the status-probe output limit
     yield* writeClaudeSession(configDir, [
       sessionEntry("aaaaaaaa-0000-4000-8000-000000000001", null, {
         role: "user",
-        content: "x".repeat(9 * 1024 * 1024),
+        // Short enough that the worker sends each one whole.
+        content: Array.from({ length: 40_000 }, () => ({ type: "text", text: "x".repeat(250) })),
       }),
+      {
+        ...sessionEntry(
+          "aaaaaaaa-0000-4000-8000-000000000002",
+          "aaaaaaaa-0000-4000-8000-000000000001",
+          {
+            role: "user",
+            content: [
+              {
+                type: "tool_result",
+                tool_use_id: "refused",
+                is_error: true,
+                content: `The user doesn't want to proceed with this tool use.${"x".repeat(600)}`,
+              },
+            ],
+          },
+        ),
+        type: "user",
+      },
+      {
+        ...sessionEntry(
+          "aaaaaaaa-0000-4000-8000-000000000003",
+          "aaaaaaaa-0000-4000-8000-000000000002",
+          { role: "user", content: "[Request interrupted by user for tool use]" },
+        ),
+        type: "user",
+      },
     ]);
     const queryCalls: Array<Parameters<typeof ClaudeSdk.query>[0]> = [];
     const runner = yield* ClaudeAgentSdkQueryRunner.pipe(
@@ -220,6 +247,7 @@ it.effect("resumes a session whose history exceeds the status-probe output limit
     yield* Effect.addFinalizer(() => session.close.pipe(Effect.orDie));
     assert.equal(queryCalls.length, 1);
     assert.equal(queryCalls[0]?.options?.resume, FORK_SESSION_ID);
+    assert.equal(queryCalls[0]?.options?.resumeSessionAt, "aaaaaaaa-0000-4000-8000-000000000001");
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 

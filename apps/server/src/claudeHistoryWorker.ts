@@ -20,6 +20,23 @@ const decodeHistoryOptions = Schema.decodeSync(
   ),
 );
 
+// Resuming reads only row shapes, ids and short markers. Whole screenshots and tool output
+// would cost the server gigabytes.
+const MAX_HISTORY_TEXT_LENGTH = 256;
+const trimHistoryText = (key: string, value: unknown) =>
+  typeof value === "string" && value.length > MAX_HISTORY_TEXT_LENGTH && key !== "uuid"
+    ? value.slice(0, MAX_HISTORY_TEXT_LENGTH)
+    : value;
+
+function encodeTrimmedHistory(messages: unknown): string {
+  try {
+    return JSON.stringify(messages, trimHistoryText);
+  } catch {
+    // The replacer runs out of stack on nesting that plain JSON.stringify can write.
+    return JSON.stringify(messages);
+  }
+}
+
 export async function runClaudeHistoryWorker(
   method: string | undefined,
   sessionId: string | undefined,
@@ -43,5 +60,7 @@ export async function runClaudeHistoryWorker(
           : (() => {
               throw new Error("Unknown Claude history operation.");
             })();
-  process.stdout.write(JSON.stringify(result));
+  process.stdout.write(
+    method === "getSessionMessages" ? encodeTrimmedHistory(result) : JSON.stringify(result),
+  );
 }
