@@ -479,6 +479,9 @@ describe("createThreadFamilyAtoms", () => {
       yield* Queue.offer(replies, failed);
       yield* settle;
       expect(registry.get(older)).toMatchObject({ next: later, status: "failed" });
+      // A rebuilt shell shows its cached rows first, and then resumes.
+      const unwatch = registry.mount(older);
+      registry.set(shellState, AsyncResult.success(shellAt(0)));
       registry.set(shellState, AsyncResult.success({ ...shellAt(5), resumedFromCache: true }));
       expect(registry.get(older)).toMatchObject({ next: later, status: "pending" });
       yield* Queue.offer(replies, failed);
@@ -492,6 +495,7 @@ describe("createThreadFamilyAtoms", () => {
       yield* settle;
       yield* olderSettles;
       expect(asked.slice(beforeRetry).map((input) => input.before)).toEqual([undefined, before]);
+      unwatch();
       expect(registry.get(older)).toMatchObject({ next: later, status: "ready" });
 
       // A cursor that does not move ends the paging instead of reading one page forever.

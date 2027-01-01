@@ -57,6 +57,10 @@ const EMPTY_MOUNTS: ReadonlyMap<string, MountedRows> = new Map();
 // for it would be thrown away once that snapshot lands, so it waits instead.
 const AWAITING_AUTHORITATIVE_SHELL = AsyncResult.initial<never, never>(true);
 
+// A cache resume retains removal history. A full snapshot clears it and invalidates old reads.
+const retainsFamilies = (state: EnvironmentShellState) =>
+  state.generation === 0 || state.resumedFromCache === true;
+
 /** Whether a family read can decide anything yet. Only a settled read can prove a thread is gone. */
 export type ThreadFamilyRead = "pending" | "failed" | "settled";
 
@@ -153,10 +157,13 @@ export function createThreadFamilyAtoms<R, ER, E>(
 ) {
   const shellStateValue = (state: AsyncResult.AsyncResult<EnvironmentShellState, E>) =>
     AsyncResult.getOrElse(state, () => null);
-  const generationAtom = Atom.family((environmentId: EnvironmentId) =>
-    Atom.make((get) => shellStateValue(get(shellStateAtom(environmentId)))?.generation ?? 0).pipe(
-      Atom.withLabel(`environment-shell-generation:${environmentId}`),
-    ),
+  // One atom, because a reader of two can meet the new generation beside the old `retained`.
+  const sessionAtom = Atom.family((environmentId: EnvironmentId) =>
+    Atom.make((get) => {
+      const state = shellStateValue(get(shellStateAtom(environmentId)));
+      const generation = state?.generation ?? 0;
+      return { generation, retained: state !== null && retainsFamilies(state) };
+    }).pipe(Atom.withLabel(`environment-shell-session:${environmentId}`)),
   );
 
   // Read again after both a full snapshot and a cache resume.
@@ -193,7 +200,7 @@ export function createThreadFamilyAtoms<R, ER, E>(
       OrchestrationV2GetThreadFamilyInput,
     ];
     return Atom.make((get) => {
-      const generation = get(generationAtom(environmentId));
+      const { generation } = get(sessionAtom(environmentId));
       return generation === 0
         ? AWAITING_AUTHORITATIVE_SHELL
         : get(familyQueryAtom({ environmentId, input: { ...input, generation } }));
@@ -218,7 +225,7 @@ export function createThreadFamilyAtoms<R, ER, E>(
     environmentId: EnvironmentId,
     input: OrchestrationV2GetThreadFamilyInput,
   ) => {
-    const generation = registry.get(generationAtom(environmentId));
+    const { generation } = registry.get(sessionAtom(environmentId));
     if (generation !== 0) {
       registry.refresh(familyQueryAtom({ environmentId, input: { ...input, generation } }));
     }
@@ -240,15 +247,10 @@ export function createThreadFamilyAtoms<R, ER, E>(
   );
 
   const olderPagesAtom = Atom.family((_key: string) => Atom.make(0));
-  const resumedAtom = Atom.family((environmentId: EnvironmentId) =>
-    Atom.make(
-      (get) => shellStateValue(get(shellStateAtom(environmentId)))?.resumedFromCache === true,
-    ),
-  );
   const familyPagesAtom = Atom.family((key: string) => {
     const [environmentId, threadId] = parseFamilyKey(key);
     return Atom.make((get): FamilyPages => {
-      const previous = get(resumedAtom(environmentId))
+      const previous = get(sessionAtom(environmentId)).retained
         ? Option.getOrNull(get.self<FamilyPages>())
         : null;
       const held = previous?.held ?? EMPTY_READS;
@@ -330,7 +332,7 @@ export function createThreadFamilyAtoms<R, ER, E>(
       const subagents =
         (subagentsSourceAtom && get(subagentsSourceAtom({ environmentId, threadId })))?.subagents ??
         [];
-      const resumed = get(resumedAtom(environmentId));
+      const { retained } = get(sessionAtom(environmentId));
       // With every page read, a child in none of them is gone, so no lookup is left to wait for.
       const partial = pagesStatus !== "ready" || pages?.at(-1)?.olderSubagents !== undefined;
       if (pages !== null && partial) {
@@ -349,11 +351,11 @@ export function createThreadFamilyAtoms<R, ER, E>(
             if (answer === "failed") failed.push(threadIds);
             return {
               threadIds,
-              read: selectEnvironmentQueryData(result) ?? (resumed ? read : null),
+              read: selectEnvironmentQueryData(result) ?? (retained ? read : null),
             };
           },
         );
-      } else if (pages !== null || !resumed) {
+      } else if (pages !== null || !retained) {
         batches = [];
       }
       const reads = batches.flatMap(({ read }) => (read === null ? [] : [read]));
@@ -508,8 +510,7 @@ export function createThreadFamilyAtoms<R, ER, E>(
       const mounts = get(mountsAtom(environmentId));
       if (snapshot === null || state === null) return null;
       const previous = Option.getOrNull(get.self<FamilySnapshot | null>());
-      // A cache resume retains removal history. A full snapshot clears it and invalidates old reads.
-      const retained = state.generation === 0 || state.resumedFromCache ? previous : null;
+      const retained = retainsFamilies(state) ? previous : null;
       // A read from before the latest authoritative snapshot can hold threads removed before it,
       // and that snapshot cleared those removals; such reads (a cached search) wait for new ones.
       const cut = snapshot.olderSettled?.asOfSequence ?? 0;
