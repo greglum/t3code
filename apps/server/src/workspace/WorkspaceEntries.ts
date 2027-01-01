@@ -743,31 +743,37 @@ export const make = Effect.gen(function* () {
           if (findTracked && !isWide && plainFileCount < plainPaths.length) {
             pathspecs.push(`:(glob)${directoryPrefix}*/*`);
           }
-          if (askWithoutIndex) pathspecs.push(":(top)*.gitignore");
-          const lookup = vcsProcess
-            .run({
-              operation: "WorkspaceEntries.list",
-              command: "git",
-              args: [
-                "-c",
-                "core.fsmonitor=false",
-                "ls-files",
-                "-t",
-                "-z",
-                "--cached",
-                "--",
-                ...pathspecs,
-              ],
-              cwd: path.join(normalizedCwd, gitRoot),
-              allowNonZeroExit: true,
-              timeoutMs: 10_000,
-              maxOutputBytes: 2 * 1024 * 1024,
-              outputMode: "error",
-            })
-            .pipe(Effect.orElseSucceed(() => undefined));
-          const [tracked, matches] = yield* Effect.all(
+          const lookUp = (...extraPathspecs: ReadonlyArray<string>) =>
+            vcsProcess
+              .run({
+                operation: "WorkspaceEntries.list",
+                command: "git",
+                args: [
+                  "-c",
+                  "core.fsmonitor=false",
+                  "ls-files",
+                  "-t",
+                  "-z",
+                  "--cached",
+                  "--",
+                  ...pathspecs,
+                  ...extraPathspecs,
+                ],
+                cwd: path.join(normalizedCwd, gitRoot),
+                allowNonZeroExit: true,
+                timeoutMs: 10_000,
+                maxOutputBytes: 2 * 1024 * 1024,
+                outputMode: "error",
+              })
+              .pipe(
+                // Null marks an answer that is too long or not UTF-8.
+                Effect.map((result) => (result.stdoutInvalidUtf8 ? null : result)),
+                Effect.catchTags({ VcsProcessOutputLimitError: () => Effect.succeed(null) }),
+                Effect.orElseSucceed(() => undefined),
+              );
+          const [found, matches] = yield* Effect.all(
             [
-              lookup,
+              askWithoutIndex ? lookUp(":(top)*.gitignore") : lookUp(),
               askWithoutIndex
                 ? checkIgnore(
                     directoryGitPath ? [...plainPaths, target.relativePath] : plainPaths,
@@ -777,19 +783,23 @@ export const make = Effect.gen(function* () {
             ],
             { concurrency: 2 },
           );
+          // .gitignore paths elsewhere can cause that, so ask once more for tracked files alone.
+          const askAgain = findTracked && askWithoutIndex && found === null;
+          const tracked = askAgain ? yield* lookUp() : found;
           let hasIndexOnlyRules = true;
-          if (tracked?.exitCode === 0 && !tracked.stdoutInvalidUtf8) {
+          if (tracked?.exitCode === 0) {
             // Each record is a status letter, a space and a path.
             const records = tracked.stdout.split("\0");
             // `H` is an ordinary file; sparse checkout may have left out others, such as `S`. Only
             // rules in this folder or above it apply to the children.
-            hasIndexOnlyRules = records.some((record) => {
-              const folder = /^[^H] (.*)\.gitignore$/s.exec(record)?.[1];
-              return (
-                folder !== undefined &&
-                (directoryPrefix.startsWith(folder) || /^(?:\.\.\/)+$/.test(folder))
-              );
-            });
+            if (!askAgain)
+              hasIndexOnlyRules = records.some((record) => {
+                const folder = /^[^H] (.*)\.gitignore$/s.exec(record)?.[1];
+                return (
+                  folder !== undefined &&
+                  (directoryPrefix.startsWith(folder) || /^(?:\.\.\/)+$/.test(folder))
+                );
+              });
             const trackedPaths = new Set(
               records.map((record) => {
                 const trackedPath = record.slice(2);
