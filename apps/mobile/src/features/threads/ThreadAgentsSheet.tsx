@@ -397,7 +397,7 @@ export function ThreadAgentsSheet(props: ThreadAgentsSheetProps) {
       ListFooterComponent={
         <LoadOlderSubagents environmentId={target.environmentId} threadId={target.threadId} />
       }
-      onEndReached={() => loadOlderSubagents(target)}
+      onEndReached={older.status === "ready" ? () => loadOlderSubagents(target) : undefined}
       renderScrollComponent={NativeScrollView}
       nestedScrollEnabled
       data={listItems}
