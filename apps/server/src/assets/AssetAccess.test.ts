@@ -1946,7 +1946,7 @@ it.layer(layerOrchestrator, { excludeTestServices: true })("AssetAccess", (it) =
   );
 
   it.effect(
-    "keeps HTML attachments bucketed while minting fresh URLs for image retries and other assets",
+    "repeats URLs for HTML and reloaded image attachments while retries and other assets get fresh ones",
     () =>
       Effect.gen(function* () {
         const config = yield* ServerConfig.ServerConfig;
@@ -1994,6 +1994,25 @@ it.layer(layerOrchestrator, { excludeTestServices: true })("AssetAccess", (it) =
           expect(freshSecond[index]!.relativeUrl).not.toBe(freshFirst[index]!.relativeUrl);
           expect(freshSecond[index]!.expiresAt).toBe(freshFirst[index]!.expiresAt + 5_000);
         }
+
+        // A page load asks for the URL it got before; only the attachment, whose bytes never
+        // change, gives it one.
+        const reload = Effect.forEach(freshResources, (resource) =>
+          issueAssetUrl({ resource, reuseUrl: true }),
+        );
+        const reused = yield* reload;
+        yield* TestClock.adjust("29 minutes");
+        const reloaded = yield* reload;
+        expect(reloaded[0]).toEqual(reused[0]);
+        for (let index = 1; index < freshResources.length; index += 1) {
+          expect(reloaded[index]!.relativeUrl).not.toBe(reused[index]!.relativeUrl);
+        }
+
+        // The next window signs a new URL, which lives 60 to 90 minutes as an HTML page's does.
+        yield* TestClock.adjust("1 minute");
+        const [renewed] = yield* reload;
+        expect(renewed!.relativeUrl).not.toBe(reused[0]!.relativeUrl);
+        expect(renewed!.expiresAt - reused[0]!.expiresAt).toBe(30 * 60_000);
       }).pipe(Effect.provide(layerTest)),
   );
 

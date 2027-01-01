@@ -286,7 +286,14 @@ export function createAssetEnvironmentAtoms<R, E>(
     readonly httpBaseUrl: string;
   } | null>,
 ) {
-  const execute = Effect.fn("assets.createUrl")(function* (input: AssetCreateUrlInput) {
+  const execute = Effect.fn("assets.createUrl")(function* (
+    target: Pick<AssetCreateUrlInput, "resource">,
+    _emit: unknown,
+    previous: Option.Option<AssetCreateUrlResult>,
+  ) {
+    // Only the first mint may repeat a URL, for the cache to answer after a reload. Images that
+    // failed load again because a later mint, as after a reconnect, changes their URL.
+    const input = Option.isNone(previous) ? { ...target, reuseUrl: true } : target;
     const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
     const minter = yield* AssetUrlMinter.AssetUrlMinter;
     const result = yield* minter.mint(input).pipe(Effect.result);

@@ -92,6 +92,11 @@ export type AssetResource = typeof AssetResource.Type;
 
 export const AssetCreateUrlInput = Schema.Struct({
   resource: AssetResource,
+  /**
+   * Asks for the URL an earlier mint of the same image attachment got, so a browser cache can
+   * answer it. Left out to load a failed image again, which needs a new URL.
+   */
+  reuseUrl: Schema.optionalKey(Schema.Boolean),
 });
 export type AssetCreateUrlInput = typeof AssetCreateUrlInput.Type;
 
