@@ -8,7 +8,6 @@ import {
 import type {
   OrchestrationV2ShellSnapshot,
   OrchestrationV2ThreadFamily,
-  OrchestrationV2ThreadProjection,
   OrchestrationV2ThreadShell,
 } from "@t3tools/contracts/orchestrationV2";
 import * as DateTime from "effect/DateTime";
@@ -33,7 +32,6 @@ import {
   createEnvironmentThreadShellAtoms,
   quietThreadShellList,
 } from "./threadShell.ts";
-import type { ThreadFamilyRead } from "./threadFamilies.ts";
 
 const environmentId = EnvironmentId.make("environment-v2");
 const remoteEnvironmentId = EnvironmentId.make("remote-environment-v2");
@@ -57,10 +55,6 @@ function makeHarness(environmentIds: ReadonlyArray<EnvironmentId> = [environment
   );
   const threadFamilyAtom = (familyEnvironmentId: EnvironmentId, threadId: ThreadId) =>
     familyAtom(JSON.stringify([familyEnvironmentId, threadId]));
-  const childReadsAtom = Atom.make<{ status: ThreadFamilyRead }>({ status: "settled" });
-  const subagentsSourceAtom = Atom.make<Pick<OrchestrationV2ThreadProjection, "subagents"> | null>(
-    null,
-  );
   const threadGroupsEnabledAtom = Atom.family((_environmentId: EnvironmentId) => Atom.make(true));
   const hiddenThreadTagsAtom = Atom.family((_environmentId: EnvironmentId) =>
     Atom.make<ReadonlyArray<string> | null>(null),
@@ -93,8 +87,6 @@ function makeHarness(environmentIds: ReadonlyArray<EnvironmentId> = [environment
     connectionPhaseAtom,
     shellStateAtom,
     threadFamilyAtom,
-    childReadsAtom,
-    subagentsSourceAtom,
     threadGroupsEnabledAtom,
     hiddenThreadTagsAtom,
     hiddenThreadTagsUnreadAtom,
@@ -104,8 +96,6 @@ function makeHarness(environmentIds: ReadonlyArray<EnvironmentId> = [environment
       connectionPhaseAtom,
       shellStateAtom,
       threadFamilyAtom,
-      childReadsAtom: () => childReadsAtom,
-      subagentsSourceAtom: () => subagentsSourceAtom,
       hiddenThreadTagsAtom,
       hiddenThreadTagsUnreadAtom,
       threadGroupsEnabledAtom,
@@ -114,28 +104,6 @@ function makeHarness(environmentIds: ReadonlyArray<EnvironmentId> = [environment
 }
 
 describe("v2 thread shell lists", () => {
-  it("drops a finished agent only once its own lookup settles without it", () => {
-    const harness = makeHarness();
-    const { registry, threads, threadFamilyAtom, childReadsAtom, subagentsSourceAtom } = harness;
-    const ref = { environmentId, threadId: v2ThreadShell.id };
-    registry.set(subagentsSourceAtom, {
-      subagents: [{ childThreadId: "deleted", status: "completed" }],
-    } as unknown as Pick<OrchestrationV2ThreadProjection, "subagents">);
-    const excluded = threads.excludedSubagentIdsAtom(ref);
-    registry.mount(excluded);
-
-    registry.set(childReadsAtom, { status: "pending" });
-    registry.set(
-      threadFamilyAtom(environmentId, ref.threadId) as Atom.Writable<
-        AsyncResult.AsyncResult<OrchestrationV2ThreadFamily, unknown>
-      >,
-      AsyncResult.success({ snapshotSequence: 1, threads: [v2ThreadShell] }),
-    );
-    expect(registry.get(excluded)).toBeNull();
-    registry.set(childReadsAtom, { status: "settled" });
-    expect([...registry.get(excluded)!]).toEqual(["deleted"]);
-  });
-
   it("reads a machine's threads as ungrouped while its Thread groups setting is off", () => {
     const { registry, threads, snapshotAtom, threadGroupsEnabledAtom } = makeHarness([
       environmentId,

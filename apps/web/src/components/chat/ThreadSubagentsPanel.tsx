@@ -908,7 +908,6 @@ export function ThreadSubagentsPanel({ threadRef }: { readonly threadRef: Scoped
   const loadOlder = () =>
     threadFamilies.loadOlderSubagents(appAtomRegistry, environmentId, threadId);
   // Unread subagents are finished, so until they load only the live counts are exact.
-  const totalCount = hasOlder ? `${overview.totalCount}+` : overview.totalCount;
   const statusSummary = summarizeSubagentStatuses(
     hasOlder ? overview.statuses.filter(isActiveSubagentStatus) : overview.statuses,
     m,
@@ -1108,13 +1107,15 @@ export function ThreadSubagentsPanel({ threadRef }: { readonly threadRef: Scoped
             <span className="min-w-0 truncate tabular-nums">
               {statusSummary}
               {statusSummary === "" ? null : " · "}
-              {gt`${plural(
-                { count: overview.totalCount },
-                {
-                  one: part`${{ count: totalCount }} subagent`,
-                  other: part`${{ count: totalCount }} subagents`,
-                },
-              )}`}
+              {hasOlder
+                ? `${overview.totalCount}+`
+                : gt`${plural(
+                    { count: overview.totalCount },
+                    {
+                      one: part`${{ count: overview.totalCount }} subagent`,
+                      other: part`${{ count: overview.totalCount }} subagents`,
+                    },
+                  )}`}
             </span>
           </footer>
         </div>

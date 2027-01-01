@@ -36,6 +36,7 @@ const EMPTY_READS: ReadonlyArray<OrchestrationV2ThreadFamily> = [];
 const FAMILY_PAGE_SIZE = 100;
 
 interface FamilyPages {
+  readonly first: ThreadFamilyRead;
   readonly reads: ReadonlyArray<OrchestrationV2ThreadFamily> | null;
   /** Where the subagents no page has read yet start, and how the next page's read is going. */
   readonly next: OrchestrationV2GetThreadFamilyInput["before"];
@@ -69,7 +70,12 @@ export function threadFamilyRead(
 }
 
 interface ChildReads {
+  /**
+   * Whether the pages and lookups are in for these `subagents`. They come together because a reader
+   * of two atoms can meet new children beside the answer for the old ones.
+   */
   readonly status: ThreadFamilyRead;
+  readonly subagents: ThreadStructure["subagents"];
   /** The lookups that failed, for the next retry. */
   readonly failed: ReadonlyArray<ReadonlyArray<ThreadId>>;
   readonly reads: ReadonlyArray<OrchestrationV2ThreadFamily>;
@@ -242,12 +248,12 @@ export function createThreadFamilyAtoms<R, ER, E>(
         ? (Option.getOrNull(get.self<FamilyPages>())?.held ?? EMPTY_READS)
         : EMPTY_READS;
       const wanted = get(olderPagesAtom(key));
-      const first = selectEnvironmentQueryData(get(familyAtom(key)));
-      if (first === null) {
-        return { reads: null, held, status: "ready", next: undefined };
-      }
-      const reads = [first];
-      let older = first.olderSubagents;
+      const result = get(familyAtom(key));
+      const first = threadFamilyRead(result);
+      const page = selectEnvironmentQueryData(result);
+      if (page === null) return { first, reads: null, held, status: "ready", next: undefined };
+      const reads = [page];
+      let older = page.olderSubagents;
       let status: FamilyPages["status"] = "ready";
       for (let index = 0; index < wanted && older !== undefined; index += 1) {
         const result = get(readFor(environmentId, { ...firstPage(threadId), before: older }));
@@ -265,7 +271,7 @@ export function createThreadFamilyAtoms<R, ER, E>(
             : next;
       }
       const shown = status === "pending" && held.length > reads.length ? held : reads;
-      return { reads: shown, held: shown, status, next: older };
+      return { first, reads: shown, held: shown, status, next: older };
     }).pipe(Atom.withLabel(`environment-thread-family-pages:${key}`));
   });
   const hasOlderSubagentsAtom = Atom.family((key: string) =>
@@ -301,18 +307,20 @@ export function createThreadFamilyAtoms<R, ER, E>(
     }> = [];
     return Atom.make((get): ChildReads => {
       if (Option.isNone(get.self())) batches = [];
-      let status: ThreadFamilyRead = "settled";
       const failed: ReadonlyArray<ThreadId>[] = [];
-      const { reads: pages, status: pagesStatus } = get(familyPagesAtom(key));
+      const { first, reads: pages, status: pagesStatus } = get(familyPagesAtom(key));
+      let status = first;
+      const subagents =
+        (subagentsSourceAtom && get(subagentsSourceAtom({ environmentId, threadId })))?.subagents ??
+        [];
       const resumed = get(resumedAtom(environmentId));
       // With every page read, a child in none of them is gone, so no lookup is left to wait for.
       const partial = pagesStatus !== "ready" || pages?.at(-1)?.olderSubagents !== undefined;
-      if (pages !== null && partial && subagentsSourceAtom !== undefined) {
+      if (pages !== null && partial) {
         const known = new Set(batches.flatMap(({ threadIds }) => threadIds));
         for (const page of pages) for (const thread of page.threads) known.add(thread.id);
         const missing = new Set<ThreadId>();
-        for (const { childThreadId: id } of get(subagentsSourceAtom({ environmentId, threadId }))
-          ?.subagents ?? []) {
+        for (const { childThreadId: id } of subagents) {
           if (id !== null && !known.has(id)) missing.add(id);
         }
         const added = Arr.chunksOf([...missing].sort(), THREAD_FAMILY_REQUEST_LIMIT);
@@ -320,7 +328,7 @@ export function createThreadFamilyAtoms<R, ER, E>(
           ({ threadIds, read }) => {
             const result = get(readFor(environmentId, { threadId, threadIds }));
             const answer = threadFamilyRead(result);
-            if (answer === "pending") status = "pending";
+            if (answer === "pending" && first === "settled") status = "pending";
             if (answer === "failed") failed.push(threadIds);
             return {
               threadIds,
@@ -331,9 +339,9 @@ export function createThreadFamilyAtoms<R, ER, E>(
       } else if (pages !== null || !resumed) {
         batches = [];
       }
-      if (failed.length > 0) status = "failed";
+      if (failed.length > 0 && first === "settled") status = "failed";
       const reads = batches.flatMap(({ read }) => (read === null ? [] : [read]));
-      return { status, failed, reads };
+      return { status, subagents, failed, reads };
     }).pipe(Atom.withLabel(`environment-thread-family-children:${key}`));
   });
   const retryChildReads = (

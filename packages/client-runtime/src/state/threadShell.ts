@@ -528,7 +528,10 @@ export function createEnvironmentThreadShellAtoms(input: {
   readonly childReadsAtom?: (
     environmentId: EnvironmentId,
     threadId: ThreadId,
-  ) => Atom.Atom<{ readonly status: ThreadFamilyRead }>;
+  ) => Atom.Atom<{
+    readonly status: ThreadFamilyRead;
+    readonly subagents: ThreadStructure["subagents"];
+  }>;
   readonly subagentsSourceAtom?: (
     ref: ScopedThreadRef,
   ) => Atom.Atom<Pick<ThreadStructure, "subagents"> | null>;
@@ -1500,13 +1503,14 @@ export function createEnvironmentThreadShellAtoms(input: {
     const ref = parseThreadKey(key);
     return Atom.make((get): ReadonlySet<ThreadId> | null => {
       if (!input.subagentsSourceAtom || get(environmentRemovedAtom(ref.environmentId))) return null;
-      let read = threadFamilyRead(get(input.threadFamilyAtom(ref.environmentId, ref.threadId)));
-      if (read === "settled" && input.childReadsAtom) {
-        read = get(input.childReadsAtom(ref.environmentId, ref.threadId)).status;
-      }
+      const lookups =
+        input.childReadsAtom && get(input.childReadsAtom(ref.environmentId, ref.threadId));
+      const read =
+        lookups?.status ??
+        threadFamilyRead(get(input.threadFamilyAtom(ref.environmentId, ref.threadId)));
       const previous = Option.getOrNull(get.self<ReadonlySet<ThreadId> | null>());
       const removals = read === "settled" ? null : get(removalsAtom(ref.environmentId));
-      const source = get(input.subagentsSourceAtom(ref));
+      const source = lookups ?? get(input.subagentsSourceAtom(ref));
       if (!source?.subagents.length) return read === "settled" ? null : previous;
       const present = new Set(get(descendantSubagentsAtomFamily(key)).map((shell) => shell.id));
       const excluded = new Set<ThreadId>();

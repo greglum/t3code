@@ -9,6 +9,7 @@ import {
   type OrchestrationV2ThreadShell,
 } from "@t3tools/contracts/orchestrationV2";
 import { describe, expect, it } from "@effect/vitest";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -36,9 +37,16 @@ import {
   type ShellStreamEvent,
 } from "./shellReducer.ts";
 import { createThreadFamilyAtoms, threadFamilyRead } from "./threadFamilies.ts";
+import { createEnvironmentThreadShellAtoms } from "./threadShell.ts";
 
 const row = (id: string, title = id) =>
-  ({ id: ThreadId.make(id), title }) as unknown as OrchestrationV2ThreadShell;
+  ({
+    id: ThreadId.make(id),
+    title,
+    createdAt: DateTime.makeUnsafe(0),
+    updatedAt: DateTime.makeUnsafe(0),
+    lineage: { parentThreadId: "parent", relationshipToParent: "subagent" },
+  }) as unknown as OrchestrationV2ThreadShell;
 
 const TARGET = new PrimaryConnectionTarget({
   environmentId: EnvironmentId.make("environment-family"),
@@ -352,6 +360,24 @@ describe("createThreadFamilyAtoms", () => {
         Stream.filter(({ status }) => status !== "pending"),
         Stream.runHead,
       );
+      // Watched before the page arrives, as an open thread does.
+      const gone = createEnvironmentThreadShellAtoms({
+        catalogValueAtom: Atom.make({
+          isReady: true,
+          entries: new Map([
+            [TARGET.environmentId, { target: TARGET, profile: Option.none(), enabled: true }],
+          ]),
+        }),
+        connectionPhaseAtom: () => Atom.make("connected" as const),
+        snapshotAtom: families.snapshotAtom,
+        shellStateAtom: () => Atom.make(EMPTY_SHELL_STATE),
+        threadFamilyAtom: families.familyAtom,
+        childReadsAtom: families.childReadsAtom,
+        subagentsSourceAtom: () => source,
+        hiddenThreadTagsAtom: () => Atom.make(null),
+        threadGroupsEnabledAtom: () => Atom.make(true),
+      }).excludedSubagentIdsAtom(ref);
+      registry.mount(gone);
       registry.set(shellState, AsyncResult.success(shellAt(3)));
       const before = { updatedAt: "2026-10-01T00:00:00.000Z", threadId: child.id };
       const firstPage = {
@@ -387,13 +413,14 @@ describe("createThreadFamilyAtoms", () => {
       expect(registry.get(childReads).status).toBe("settled");
       expect(mergedIds()).toEqual(["parent", "idle-child", "resumed"]);
 
-      // A failed lookup says so, and mounting the family asks again.
+      // A failed lookup says so, hides nobody, and mounting the family asks again.
       const failed = Effect.fail(new OrchestrationV2GetShellSnapshotError({ message: "failed" }));
       setChildren("idle-child", "resumed", "gone");
       yield* Queue.offer(replies, failed);
       yield* lookupAnswers;
       expect(asked.at(-1)?.threadIds).toEqual(["gone"]);
       expect(registry.get(childReads).status).toBe("failed");
+      expect(registry.get(gone)).toBeNull();
 
       loadOlder();
       expect(registry.get(older).status).toBe("pending");
@@ -412,6 +439,7 @@ describe("createThreadFamilyAtoms", () => {
       ]);
       yield* olderSettles;
       expect(registry.get(childReads).status).toBe("settled");
+      expect([...registry.get(gone)!]).toEqual(["gone"]);
       expect(registry.get(older)).toMatchObject({ next: undefined, status: "ready" });
       expect(registry.get(families.hasOlderSubagentsAtom(ref))).toBe(false);
       expect(mergedIds()).toEqual(["parent", "idle-child", "older-child", "resumed"]);
