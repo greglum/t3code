@@ -73,7 +73,16 @@ export const make = Effect.gen(function* () {
     );
     const magicDnsName =
       tailscaleStatus?.running === false ? null : (tailscaleStatus?.magicDnsName ?? null);
-    const hostAddresses = [...(yield* yield* HostProcess.Addresses)];
+    // sshd binds interface addresses. Resolving the hostname as well has blocked a libuv thread
+    // for 35 seconds on macOS, and the process cannot exit until the lookup returns.
+    const networkInterfaces = yield* HostProcess.NetworkInterfaces;
+    const hostAddresses = Array.from(
+      new Set(
+        Object.values(networkInterfaces()).flatMap(
+          (entries) => entries?.map((entry) => entry.address) ?? [],
+        ),
+      ),
+    );
     // Status lists only IPv4; take the tailnet IPv6 address from the interfaces.
     const tailnetAddresses = new Set([
       ...(tailscaleStatus?.tailnetIpv4Addresses ?? []),

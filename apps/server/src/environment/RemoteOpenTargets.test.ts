@@ -109,19 +109,27 @@ const resolveTargets = (input: {
   ).pipe(
     Effect.provideService(HostProcess.Platform, input.platform ?? "linux"),
     Effect.provideService(HostProcess.Hostname, input.hostname),
-    Effect.provideService(
-      HostProcess.Addresses,
-      Effect.succeed(
-        new Set([
-          "127.0.0.1",
-          "::1",
-          LAN_ADDRESS,
-          LINK_LOCAL_ADDRESS,
-          ...(input.tunnelAddresses ?? []),
-          ...(input.extraAddresses ?? []),
-        ]),
-      ),
-    ),
+    // A pending hostname lookup cannot be cancelled and holds up server exit.
+    Effect.provideService(HostProcess.Addresses, Effect.die(new Error("Resolved the hostname"))),
+    Effect.provideService(HostProcess.NetworkInterfaces, () => ({
+      test: [
+        "127.0.0.1",
+        "::1",
+        LAN_ADDRESS,
+        LINK_LOCAL_ADDRESS,
+        ...(input.tunnelAddresses ?? []),
+        ...(input.extraAddresses ?? []),
+      ].map((address) => ({
+        address,
+        netmask: "",
+        mac: "",
+        internal: false,
+        cidr: null,
+        ...(address.includes(":")
+          ? { family: "IPv6" as const, scopeid: 0 }
+          : { family: "IPv4" as const }),
+      })),
+    })),
     Effect.provideService(
       HostProcess.TunnelAddresses,
       Effect.succeed(new Set(input.tunnelAddresses ?? [])),
@@ -246,7 +254,7 @@ describe("RemoteOpenTargets", () => {
       Effect.gen(function* () {
         // sshd's default MaxStartups 10:30:100 drops connections once 10 are unauthenticated.
         const bridgeGateways = Array.from({ length: 30 }, (_, index) => `172.18.${index}.1`);
-        let dials = 0;
+        const dialed: Array<string> = [];
         let inFlight = 0;
         let peakInFlight = 0;
         const noTailscale = { exitCode: 1, stdout: "" };
@@ -254,9 +262,9 @@ describe("RemoteOpenTargets", () => {
           sshd: {
             ipv4: true,
             ipv6: true,
-            dial: () =>
+            dial: (host) =>
               Effect.gen(function* () {
-                dials += 1;
+                dialed.push(host);
                 inFlight += 1;
                 peakInFlight = Math.max(peakInFlight, inFlight);
                 yield* Effect.yieldNow;
@@ -267,11 +275,13 @@ describe("RemoteOpenTargets", () => {
           tailscale: { status: noTailscale, prefs: noTailscale },
           hostname: "bb-1",
           username: "t3-user",
-          extraAddresses: bridgeGateways,
+          // Two interfaces can hold one address.
+          extraAddresses: [LAN_ADDRESS, ...bridgeGateways],
         });
         expect(targets).toEqual([{ kind: "mdns", host: "bb-1.local", username: "t3-user" }]);
         expect(peakInFlight).toBeLessThanOrEqual(4);
-        expect(dials).toBeLessThanOrEqual(4);
+        expect(dialed.length).toBeLessThanOrEqual(4);
+        expect(dialed).toEqual([...new Set(dialed)]);
       }),
   );
 });
