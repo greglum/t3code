@@ -952,7 +952,11 @@ export const layerAssetRoute = HttpRouter.add(
     // refuse a full read without one.
     const isTextAttachment =
       "download" in asset && !("file" in asset) && TEXT_ATTACHMENT_PATTERN.test(asset.path);
-    return yield* isTextAttachment ? compressTextAttachment(response) : response;
+    if (!isTextAttachment) return yield* response;
+    // The middleware skips 206 replies, which must vary like the full reply.
+    return yield* compressTextAttachment(
+      Effect.map(response, HttpServerResponse.setHeader("vary", "Accept-Encoding")),
+    );
   }),
   SIGNED_URL_ROUTE_OPTIONS,
 );

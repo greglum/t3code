@@ -2233,11 +2233,12 @@ it.layer(layerOrchestrator, { excludeTestServices: true })("AssetAccess", (it) =
           expect(head.headers.get("content-encoding")).toBe("gzip");
           expect(head.headers.get("content-length")).toBeNull();
 
-          const range = yield* fetchAsset(log, { headers: { range: "bytes=10-29" } });
+          const range = yield* fetchAsset(log, { headers: { range: "bytes=10-1033" } });
           expect(range.status).toBe(206);
           expect(range.headers.get("content-encoding")).toBeNull();
-          expect(range.headers.get("content-range")).toBe(`bytes 10-29/${size}`);
-          expect(range.body.toString()).toBe(text.slice(10, 30));
+          expect(range.headers.get("vary")).toBe("Accept-Encoding");
+          expect(range.headers.get("content-range")).toBe(`bytes 10-1033/${size}`);
+          expect(range.body.toString()).toBe(text.slice(10, 1034));
         }
 
         const directory = yield* fs.makeTempDirectoryScoped({ prefix: "t3-asset-text-" });
