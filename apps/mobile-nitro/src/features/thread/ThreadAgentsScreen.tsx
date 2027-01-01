@@ -30,6 +30,7 @@ import { useInspectorPane } from "../../navigation/splitView.ts";
 import type { DetailRoutes } from "../../routes.ts";
 import { environmentPresentations } from "../../state/environments.ts";
 import { peerLinkEnvironment } from "../../state/peerLinks.ts";
+import { appAtomRegistry } from "../../state/registry.ts";
 import { serverEnvironment } from "../../state/server.ts";
 import {
   environmentProjects,
@@ -47,6 +48,7 @@ import {
   type TreeRowProps,
   type TreeRowStop,
 } from "../../ui/TreeRow.tsx";
+import { ForgeListMoreRow } from "../forge/ForgeListRow.tsx";
 import { confirmDeleteThread } from "../home/threadListActions.ts";
 import {
   buildSubagentProviderLookup,
@@ -113,16 +115,24 @@ export function useThreadHasSubagents(threadRef: ScopedThreadRef | null): boolea
       : environmentThreadShells.quietThreadShellAtom(threadRef),
     selectHasRunningSubagents,
   );
+  const hasOlder = useAtomValue(threadFamilies.hasOlderSubagentsAtom(threadRef));
   return useMemo(() => {
     if (threadRef === null) return false;
-    if (hasRunningSubagent) return true;
+    if (hasRunningSubagent || hasOlder) return true;
     return hasAnyThreadSubagents({
       currentThreadId: threadRef.threadId,
       projection: subagentsSource,
       shells: descendantShells,
       excludedChildIds,
     });
-  }, [descendantShells, excludedChildIds, hasRunningSubagent, subagentsSource, threadRef]);
+  }, [
+    descendantShells,
+    excludedChildIds,
+    hasOlder,
+    hasRunningSubagent,
+    subagentsSource,
+    threadRef,
+  ]);
 }
 
 /**
@@ -433,6 +443,11 @@ export function ThreadAgentsScreen(props?: { readonly inspector?: ThreadAgentsIn
   useMountThreadFamily(threadRef, "sheet");
   const excludedChildIds = useAtomValue(environmentThreadShells.excludedSubagentIdsAtom(threadRef));
 
+  const older = useAtomValue(
+    threadFamilies.olderSubagentsAtom(threadRef.environmentId, threadRef.threadId),
+  );
+  const loadOlder = () =>
+    threadFamilies.loadOlderSubagents(appAtomRegistry, threadRef.environmentId, threadRef.threadId);
   const subagentsSource = useAtomValue(environmentThreadDetails.subagentsSourceAtom(threadRef));
   const descendantShells = useAtomValue(environmentThreadShells.descendantSubagentsAtom(threadRef));
   const parentShell =
@@ -466,9 +481,17 @@ export function ThreadAgentsScreen(props?: { readonly inspector?: ThreadAgentsIn
         projection: subagentsSource,
         shells: descendantShells,
         excludedChildIds,
+        failedLookupIds: older.failedLookups,
         resolve: m,
       }),
-    [descendantShells, excludedChildIds, m, subagentsSource, threadRef.threadId],
+    [
+      descendantShells,
+      excludedChildIds,
+      m,
+      older.failedLookups,
+      subagentsSource,
+      threadRef.threadId,
+    ],
   );
   const sections = useMemo(() => agentSections(overview.rows), [overview.rows]);
   const reachSubagents = useMemo(
@@ -573,7 +596,7 @@ export function ThreadAgentsScreen(props?: { readonly inspector?: ThreadAgentsIn
       {/* A thread keeps every agent it ever started. Each top-level agent is a List cell of its
         own, so only the ones on screen are mounted; a card's cells join into one card. */}
       <ScrollPage lazy paddingHorizontal={20} paddingTop={8} paddingBottom={24}>
-        {sections.length === 0 ? (
+        {sections.length === 0 && older.next === undefined ? (
           <Text
             key="empty"
             fontSize={14}
@@ -629,6 +652,16 @@ export function ThreadAgentsScreen(props?: { readonly inspector?: ThreadAgentsIn
               );
             });
           })
+        )}
+        {older.next === undefined ? null : (
+          <ForgeListMoreRow
+            // A new key reads the next page, so a page that added no rows waits for a tap.
+            key={`more:${overview.rows.length}`}
+            loading={older.status === "pending"}
+            error={older.status === "failed" ? m(msg("Could not load this list")) : null}
+            onLoadMore={loadOlder}
+            onRetry={loadOlder}
+          />
         )}
       </ScrollPage>
     </View>

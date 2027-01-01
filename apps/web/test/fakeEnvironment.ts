@@ -262,6 +262,7 @@ export interface FakeThread {
   readonly runs: ReadonlyArray<OrchestrationV2Run>;
   readonly items: ReadonlyArray<OrchestrationV2TurnItem>;
   readonly runtimeRequests?: OrchestrationV2ThreadProjection["runtimeRequests"];
+  readonly subagents?: OrchestrationV2ThreadProjection["subagents"];
 }
 
 /** A thread of `turns` user prompts, each answered in markdown with a list and inline code. */
@@ -384,7 +385,7 @@ function projectionOf(thread: FakeThread): OrchestrationV2ThreadProjection {
     runs: [...thread.runs],
     attempts: [],
     nodes: [],
-    subagents: [],
+    subagents: [...(thread.subagents ?? [])],
     providerSessions: [],
     providerThreads: [...(thread.providerThreads ?? [])],
     providerTurns: [],
@@ -465,6 +466,18 @@ const subscribe = <A>(first: ReadonlyArray<A>, register?: (queue: Queue.Queue<A>
     }),
   );
 
+/** Every thread that shares this one's root, as a small family's read answers. */
+export const familyOf = (threadId: ThreadId) => {
+  const rootOf = (thread: FakeThread) => parentOf(thread) ?? thread.id;
+  const requested = threads.find((candidate) => candidate.id === threadId);
+  return Effect.succeed({
+    snapshotSequence: sequence,
+    threads: requested
+      ? threads.filter((thread) => rootOf(thread) === rootOf(requested)).map(shellOf)
+      : [],
+  });
+};
+
 type RpcHandler = (input: never, environmentId: EnvironmentId) => unknown;
 const handlers: Record<string, RpcHandler> = {
   // Recorded, and accepted only when the scenario asks, since a pending command holds every
@@ -532,16 +545,8 @@ const handlers: Record<string, RpcHandler> = {
       },
     );
   },
-  [ORCHESTRATION_V2_WS_METHODS.getThreadFamily]: (input: { readonly threadId: ThreadId }) => {
-    const rootOf = (thread: FakeThread) => parentOf(thread) ?? thread.id;
-    const requested = threads.find((candidate) => candidate.id === input.threadId);
-    return Effect.succeed({
-      snapshotSequence: sequence,
-      threads: requested
-        ? threads.filter((thread) => rootOf(thread) === rootOf(requested)).map(shellOf)
-        : [],
-    });
-  },
+  [ORCHESTRATION_V2_WS_METHODS.getThreadFamily]: (input: { readonly threadId: ThreadId }) =>
+    familyOf(input.threadId),
   [WS_METHODS.subscribeVcsStatus]: () =>
     subscribe<VcsStatusStreamEvent>([], (queue) => {
       vcsStatusSubscriber = queue;

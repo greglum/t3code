@@ -53,6 +53,7 @@ import {
 } from "./SubagentRow";
 import { SUBAGENT_TONE_TEXT_CLASS, SubagentStatusDot } from "./SubagentStatusDot";
 import { resolveSubagentRowPresentation } from "./threadAgentsPresentation";
+import { LoadOlderSubagents, loadOlderSubagents, useOlderSubagents } from "./LoadOlderSubagents";
 import { useVisibleElapsedClock } from "./use-visible-second-clock";
 import { useSubagentStop } from "./useSubagentStop";
 import { MetaSeparator, ThreadWorkflowGroup } from "./ThreadWorkflowGroup";
@@ -261,8 +262,9 @@ export function useThreadHasSubagents(target: AgentsTarget | null): boolean {
       : environmentThreadShells.quietThreadShellAtom(target),
     (shell) => (shell?.runningSubagentCount ?? 0) > 0,
   );
+  const hasOlder = useAtomValue(threadFamilies.hasOlderSubagentsAtom(target));
   if (target === null) return false;
-  if (hasRunningSubagent) return true;
+  if (hasRunningSubagent || hasOlder) return true;
   return hasAnyThreadSubagents({
     currentThreadId: target.threadId,
     projection: subagentsSource,
@@ -284,8 +286,7 @@ export function ThreadAgentsSheet(props: ThreadAgentsSheetProps) {
   const { confirmDeleteThread } = useThreadListActions();
 
   useMountThreadFamily(target, "sheet");
-  const excludedChildIds = useAtomValue(environmentThreadShells.excludedSubagentIdsAtom(target));
-
+  const older = useOlderSubagents(target);
   const subagentsSource = useAtomValue(environmentThreadDetails.subagentsSourceAtom(target));
   const descendantShells = useAtomValue(environmentThreadShells.descendantSubagentsAtom(target));
   const parentShell = useQuietThreadShell(target)?.source ?? null;
@@ -309,7 +310,8 @@ export function ThreadAgentsSheet(props: ThreadAgentsSheetProps) {
     currentThreadId: target.threadId,
     projection: subagentsSource,
     shells: descendantShells,
-    excludedChildIds,
+    excludedChildIds: useAtomValue(environmentThreadShells.excludedSubagentIdsAtom(target)),
+    failedLookupIds: older.failedLookups,
     resolve: messages,
   });
   const reachSubagents = [
@@ -392,13 +394,19 @@ export function ThreadAgentsSheet(props: ThreadAgentsSheetProps) {
 
   const content = (
     <LegendList
+      ListFooterComponent={
+        <LoadOlderSubagents environmentId={target.environmentId} threadId={target.threadId} />
+      }
+      onEndReached={older.status === "ready" ? () => loadOlderSubagents(target) : undefined}
       renderScrollComponent={NativeScrollView}
       nestedScrollEnabled
       data={listItems}
       ListEmptyComponent={
-        <Text className="pt-6 text-center text-sm text-foreground-muted">
-          <T>No agents yet</T>
-        </Text>
+        older.next ? null : (
+          <Text className="pt-6 text-center text-sm text-foreground-muted">
+            <T>No agents yet</T>
+          </Text>
+        )
       }
       extraData={{ tree, selectedPhaseByWorkflow }}
       keyExtractor={(item) => item.key}

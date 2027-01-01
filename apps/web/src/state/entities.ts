@@ -777,15 +777,17 @@ export function useExcludedSubagentIds(ref: ScopedThreadRef | null) {
 
 const threadHasSubagentsAtomFamily = Atom.family((key: string) => {
   const ref = parseThreadKey(key);
-  return Atom.make((get) =>
-    hasAnyThreadSubagents({
-      currentThreadId: ref.threadId,
-      projection: get(environmentThreadDetails.threadOutlineAtom(ref))?.projection ?? null,
-      shells: get(environmentThreadShells.descendantSubagentsAtom(ref)),
-      excludedChildIds: get(threadNeedsFamilyAtomFamily(key))
-        ? get(environmentThreadShells.excludedSubagentIdsAtom(ref))
-        : null,
-    }),
+  return Atom.make(
+    (get) =>
+      get(threadFamilies.hasOlderSubagentsAtom(ref)) ||
+      hasAnyThreadSubagents({
+        currentThreadId: ref.threadId,
+        projection: get(environmentThreadDetails.threadOutlineAtom(ref))?.projection ?? null,
+        shells: get(environmentThreadShells.descendantSubagentsAtom(ref)),
+        excludedChildIds: get(threadNeedsFamilyAtomFamily(key))
+          ? get(environmentThreadShells.excludedSubagentIdsAtom(ref))
+          : null,
+      }),
   ).pipe(Atom.withLabel(`web-thread-has-subagents:${key}`));
 });
 

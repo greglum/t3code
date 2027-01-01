@@ -76,6 +76,8 @@ import {
   type OrchestrationV2RunAttempt,
   type OrchestrationV2RuntimeRequest,
   type OrchestrationV2Subagent,
+  type OrchestrationV2ThreadFamily,
+  type OrchestrationV2ThreadFamilyCursor,
   type OrchestrationV2ThreadShellSnapshot,
   type OrchestrationV2ShellThreadStatus,
   type OrchestrationV2ThreadShell,
@@ -1107,6 +1109,21 @@ export interface ProjectionStoreV2Shape {
   readonly listOlderSettledThreads: (
     query: OlderSettledThreadsQuery,
   ) => Effect.Effect<OlderSettledThreadsListing, ProjectionStoreV2Error>;
+  /**
+   * The rows of one page of a thread's family, or null when the whole family fits in `limit`.
+   * `getThreadFamily` in the contracts describes the page.
+   */
+  readonly listThreadFamilyPage: (query: {
+    readonly threadId: ThreadId;
+    readonly limit: number;
+    readonly before?: OrchestrationV2ThreadFamilyCursor;
+  }) => Effect.Effect<
+    | (Pick<OrchestrationV2ThreadFamily, "olderSubagents"> & {
+        readonly threadIds: ReadonlyArray<ThreadId>;
+      })
+    | null,
+    ProjectionStoreV2Error
+  >;
   /**
    * Callers that combine the shell with other reads run this inside their own
    * transaction and the returned decode after it commits, so the shared
@@ -15922,6 +15939,90 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       };
     }, Effect.mapError(shellSnapshotReadError));
 
+    const listThreadFamilyPage: ProjectionStoreV2Shape["listThreadFamilyPage"] = Effect.fn(
+      "ProjectionStore.listThreadFamilyPage",
+    )(function* ({ threadId, limit, before }) {
+      const root = sql`(
+        SELECT json_extract(member.payload_json, '$.lineage.rootThreadId')
+        FROM orchestration_v2_projection_threads member
+        WHERE member.thread_id = ${threadId}
+      )`;
+      // Archived and deleted members count here too, so a family this passes always fits.
+      const [size] = yield* sql<{ readonly count: number }>`
+        SELECT COUNT(*) AS count FROM (
+          SELECT 1 FROM orchestration_v2_projection_threads t
+            INDEXED BY orchestration_v2_projection_threads_root_thread_idx
+          WHERE ${indexedField("$.lineage.rootThreadId")} = ${root}
+          LIMIT ${limit + 1}
+        )
+      `;
+      if (size!.count <= limit) return null;
+      // The index covers every field read here, so picking a page seeks no thread payloads.
+      const members = yield* sql<{
+        readonly thread_id: ThreadId;
+        readonly updated_at: string;
+        readonly parent_id: ThreadId | null;
+        readonly is_subagent: number;
+        readonly is_older: number | null;
+      }>`
+        SELECT t.thread_id, t.updated_at,
+          ${indexedField("$.lineage.parentThreadId")} AS parent_id,
+          ${indexedField("$.lineage.relationshipToParent")} IS 'subagent' AS is_subagent,
+          (t.updated_at, t.thread_id)
+            < (${before?.updatedAt ?? null}, ${before?.threadId ?? null}) AS is_older
+        FROM orchestration_v2_projection_threads t
+          INDEXED BY orchestration_v2_projection_threads_active_shell_idx
+        WHERE t.deleted_at IS NULL AND t.archived_at IS NULL
+          AND ${indexedField("$.lineage.rootThreadId")} = ${root}
+        ORDER BY t.updated_at DESC, t.thread_id DESC
+      `;
+      const byId = new Map(members.map((member) => [member.thread_id, member]));
+      const children = Map.groupBy(
+        members.filter((member) => member.is_subagent === 1),
+        (member) => member.parent_id,
+      );
+      const descendants = new Set<ThreadId>();
+      const queue: Array<ThreadId> = [threadId];
+      for (const parentId of queue) {
+        for (const { thread_id: id } of children.get(parentId) ?? []) {
+          if (id === threadId || descendants.has(id)) continue;
+          descendants.add(id);
+          queue.push(id);
+        }
+      }
+      const subagents = members.filter((member) => descendants.has(member.thread_id));
+      const start =
+        before === undefined ? 0 : subagents.findIndex((member) => member.is_older === 1);
+      const page = start === -1 ? [] : subagents.slice(start, start + limit);
+      // A client reaches a subagent from its parent, so each row comes with its ancestors.
+      const withAncestors = (rows: ReadonlyArray<{ readonly thread_id: ThreadId }>) => {
+        const ids = new Set<ThreadId>();
+        for (const row of rows) {
+          let member = byId.get(row.thread_id);
+          while (member !== undefined && !ids.has(member.thread_id)) {
+            ids.add(member.thread_id);
+            member = member.parent_id === null ? undefined : byId.get(member.parent_id);
+          }
+        }
+        return ids;
+      };
+      const others =
+        before === undefined
+          ? members.filter((member) => member.is_subagent === 0).slice(0, limit)
+          : [];
+      const threadIds = [...withAncestors([{ thread_id: threadId }, ...others, ...page])];
+      const last = page.at(-1);
+      if (last === undefined) return { threadIds };
+      // Ancestors already sent with this page or an earlier one are not left to read.
+      const sent = withAncestors(subagents.slice(0, start + page.length));
+      return subagents.every((member) => sent.has(member.thread_id))
+        ? { threadIds }
+        : {
+            threadIds,
+            olderSubagents: { updatedAt: last.updated_at, threadId: last.thread_id },
+          };
+    }, Effect.mapError(shellSnapshotReadError));
+
     const getThreadShell: ProjectionStoreV2Shape["getThreadShell"] = (threadId) =>
       sql.withTransaction(selectShellThreadRows(threadId).pipe(Effect.flatMap(readShellRows))).pipe(
         Effect.flatMap(decodeShells),
@@ -16012,6 +16113,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       listActiveThreadPage: readOnReader(listActiveThreadPage),
       readShellSnapshot: readOnReader(readShellSnapshot),
       listOlderSettledThreads: readOnReader(listOlderSettledThreads),
+      listThreadFamilyPage: readOnReader(listThreadFamilyPage),
       getThreadShell: readOnReader(getThreadShell),
       hasProviderThread: readOnReader(hasProviderThread),
       findGuestShareThreadId: readOnReader(findGuestShareThreadId),

@@ -15,6 +15,7 @@ import {
   summarizeSubagentStatuses,
 } from "@t3tools/client-runtime/state/subagent-display";
 import {
+  isActiveSubagentStatus,
   isTerminalSubagentStatus,
   promptTitle,
   workflowMemberModelSelection,
@@ -865,6 +866,8 @@ export function ThreadSubagentsPanel({ threadRef }: { readonly threadRef: Scoped
   const familyReadState = threadFamilyRead(
     useAtomValue(threadFamilies.familyAtom(environmentId, threadId)),
   );
+  const older = useAtomValue(threadFamilies.olderSubagentsAtom(environmentId, threadId));
+  const hasOlder = older.next !== undefined;
   const projection = useQuietThreadProjection(threadRef)?.projection ?? null;
   const currentShell = useQuietThreadShell(threadRef);
   const descendantShells = useDescendantSubagentShells(threadRef);
@@ -899,8 +902,17 @@ export function ThreadSubagentsPanel({ threadRef }: { readonly threadRef: Scoped
     reopenedRemoteTaskIds: reopenedRemoteTasks,
     isThreadHidden: (targetId) => hiddenKeys.has(threadKey({ environmentId, threadId: targetId })),
     excludedChildIds: useAtomValue(environmentThreadShells.excludedSubagentIdsAtom(threadRef)),
+    failedLookupIds: older.failedLookups,
     resolve: m,
   });
+
+  const loadOlder = () =>
+    threadFamilies.loadOlderSubagents(appAtomRegistry, environmentId, threadId);
+  // Unread subagents are finished, so until they load only the live counts are exact.
+  const statusSummary = summarizeSubagentStatuses(
+    hasOlder ? overview.statuses.filter(isActiveSubagentStatus) : overview.statuses,
+    m,
+  );
 
   // A workflow starts expanded when it is active as its row first appears, and stays as it is
   // from then on, whether or not its row has been scrolled into view yet.
@@ -947,7 +959,8 @@ export function ThreadSubagentsPanel({ threadRef }: { readonly threadRef: Scoped
   };
 
   if (hiddenKeys.has(threadKey(threadRef))) return null;
-  if (overview.rows.length === 0) {
+  // Every loaded row can be hidden, such as a rolled-back turn's, with older ones left to read.
+  if (overview.rows.length === 0 && !hasOlder) {
     const loadingEmpty =
       familyReadState === "pending" ||
       (familyReadState !== "failed" &&
@@ -1053,7 +1066,27 @@ export function ThreadSubagentsPanel({ threadRef }: { readonly threadRef: Scoped
                 renderItem={({ item: row }) => <SubagentRowItem row={row} />}
                 estimatedItemSize={48}
                 drawDistance={480}
+                onEndReached={loadOlder}
               />
+              {/* The list loads the next page itself, unless a page failed or added no rows. */}
+              {hasOlder && familyReadState !== "failed" ? (
+                <Button
+                  size="xs"
+                  variant="ghost-muted"
+                  // Anchored to this button, the list would jump past the rows it just loaded.
+                  className="mt-1 self-center [overflow-anchor:none]"
+                  disabled={older.status === "pending"}
+                  onClick={loadOlder}
+                >
+                  {older.status === "pending" ? (
+                    <T>Loading…</T>
+                  ) : older.status === "failed" ? (
+                    <T>Retry</T>
+                  ) : (
+                    <T>Load more</T>
+                  )}
+                </Button>
+              ) : null}
               {familyReadState === "failed" ? (
                 <div className="mt-2 flex items-center justify-between gap-2 border-t border-border/60 px-2 pt-2 text-xs text-muted-foreground">
                   <span className="min-w-0 truncate">
@@ -1073,15 +1106,17 @@ export function ThreadSubagentsPanel({ threadRef }: { readonly threadRef: Scoped
 
           <footer className="flex items-center justify-between border-t border-border/60 px-2.5 py-1.5 text-2xs text-muted-foreground">
             <span className="min-w-0 truncate tabular-nums">
-              {summarizeSubagentStatuses(overview.statuses, m)}
-              {" · "}
-              {gt`${plural(
-                { count: overview.totalCount },
-                {
-                  one: part`${{ count: overview.totalCount }} subagent`,
-                  other: part`${{ count: overview.totalCount }} subagents`,
-                },
-              )}`}
+              {statusSummary}
+              {statusSummary === "" ? null : " · "}
+              {hasOlder
+                ? `${overview.totalCount}+`
+                : gt`${plural(
+                    { count: overview.totalCount },
+                    {
+                      one: part`${{ count: overview.totalCount }} subagent`,
+                      other: part`${{ count: overview.totalCount }} subagents`,
+                    },
+                  )}`}
             </span>
           </footer>
         </div>

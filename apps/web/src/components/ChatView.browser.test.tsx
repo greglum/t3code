@@ -15,6 +15,7 @@ import {
   EnvironmentId,
   EventId,
   MessageId,
+  NodeId,
   ProjectId,
   ProviderThreadId,
   RunId,
@@ -23,6 +24,7 @@ import {
 } from "@t3tools/contracts/baseSchemas";
 import {
   ORCHESTRATION_V2_WS_METHODS,
+  type OrchestrationV2GetThreadFamilyInput,
   type OrchestrationV2ProviderThread,
   type OrchestrationV2ThreadLaunchInput,
 } from "@t3tools/contracts/orchestrationV2";
@@ -83,6 +85,7 @@ import {
   PROJECT_ID,
   answerRpc,
   dispatchedCommands,
+  familyOf,
   installFakeEnvironment,
   pushThreadEvent,
   rejectPendingCommand,
@@ -2150,3 +2153,86 @@ it("keeps an unused side chat with an unsent draft when closing its tab", async 
     expect(dispatchedCommands().map((command) => command.type)).toContain("thread.delete"),
   );
 });
+
+// A small family, or any from an older server, comes whole. A large one's page can leave out the
+// open subagent, which then needs a read of its own.
+it.each([
+  { reply: "whole", omitted: null, reads: ["parent-family"], footer: "1 done · 1 subagent" },
+  {
+    reply: "a page",
+    omitted: "rolled-back-child",
+    reads: ["parent-family", "rolled-back-child"],
+    footer: "1+",
+  },
+])(
+  "keeps the way back to older subagents from a side tab when the family is $reply",
+  async (family) => {
+    await page.viewport(1400, 900);
+    const history = threadWithHistory("parent-family", 2);
+    const open = { ...threadWithHistory("rolled-back-child", 1), providerSubagentOf: history.id };
+    const older = { ...threadWithHistory("older-child", 1), providerSubagentOf: history.id };
+    const parent = {
+      ...history,
+      runs: history.runs.map((run, index) =>
+        index === 1 ? { ...run, status: "rolled_back" as const } : run,
+      ),
+      subagents: [
+        {
+          id: NodeId.make("task"),
+          threadId: history.id,
+          runId: history.runs[1]!.id,
+          parentNodeId: NodeId.make("turn"),
+          origin: "provider_native" as const,
+          createdBy: "agent" as const,
+          driver: ProviderDriverKind.make("codex"),
+          providerInstanceId: ProviderInstanceId.make("codex"),
+          providerThreadId: null,
+          childThreadId: open.id,
+          nativeTaskRef: null,
+          prompt: "Check the tests",
+          title: null,
+          model: null,
+          status: "completed" as const,
+          result: null,
+          startedAt: null,
+          completedAt: null,
+          updatedAt: DateTime.makeUnsafe(0),
+        },
+      ],
+    };
+    using _environment = installFakeEnvironment([
+      parent,
+      { ...open, olderSettled: true },
+      { ...older, olderSettled: true },
+    ]);
+    const reads: ThreadId[] = [];
+    using _family = answerRpc(
+      ORCHESTRATION_V2_WS_METHODS.getThreadFamily,
+      ({ threadId, before, threadIds }: OrchestrationV2GetThreadFamilyInput) => {
+        // The next page and the lookups by id stay out, so the panel shows a partly read family.
+        if (before !== undefined || threadIds !== undefined) return Effect.never;
+        reads.push(threadId);
+        return familyOf(threadId).pipe(
+          Effect.map((whole) => ({
+            ...whole,
+            threads: whole.threads.filter(({ id }) => id === threadId || id !== family.omitted),
+            ...(family.omitted !== null && threadId === parent.id
+              ? { olderSubagents: { updatedAt: DateTime.makeUnsafe(0), threadId: older.id } }
+              : {}),
+          })),
+        );
+      },
+    );
+    await using _app = await openApp(`/${ENVIRONMENT_ID}/${parent.id}`);
+    await expect.element(page.getByText(`Answer 0 for ${parent.id}.`)).toBeVisible();
+    const parentRef = scopeThreadRef(ENVIRONMENT_ID, parent.id);
+    act(() => useRightPanelStore.getState().openThread(parentRef, open.id));
+    await expect.element(page.getByText(`Answer 0 for ${open.id}.`)).toBeVisible();
+    await expect.element(page.getByRole("button", { name: "Back to subagents" })).toBeVisible();
+    await expect.poll(() => reads).toEqual(family.reads);
+    await page.getByRole("button", { name: "Back to subagents" }).click();
+    await expect
+      .element(page.getByTestId("thread-subagents-panel").getByText(family.footer))
+      .toBeVisible();
+  },
+);

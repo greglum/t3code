@@ -4854,8 +4854,33 @@ export const OrchestrationV2SubscribeShellInput = Schema.Struct({
 });
 export type OrchestrationV2SubscribeShellInput = typeof OrchestrationV2SubscribeShellInput.Type;
 
+/** Where a page of a family's subagents starts: below this update time, then below this id. */
+export const OrchestrationV2ThreadFamilyCursor = Schema.Struct({
+  updatedAt: IsoDateTime,
+  threadId: ThreadId,
+});
+export type OrchestrationV2ThreadFamilyCursor = typeof OrchestrationV2ThreadFamilyCursor.Type;
+
+/** The most threads one family request names or pages by. */
+export const THREAD_FAMILY_REQUEST_LIMIT = 200;
+
+/** Older servers ignore the optional reads below and answer with the whole family. */
 export const OrchestrationV2GetThreadFamilyInput = Schema.Struct({
   threadId: ThreadId,
+  /**
+   * A family with more threads than this answers with a page: the thread, its newest subagents at
+   * any depth, every ancestor of those, and the family's newest other threads. `olderSubagents`
+   * then says where the rest starts. Live subagents outside the page are in the shell.
+   */
+  subagentLimit: Schema.optionalKey(
+    Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: THREAD_FAMILY_REQUEST_LIMIT })),
+  ),
+  /** With `subagentLimit`, the next page: an earlier page's `olderSubagents`. */
+  before: Schema.optionalKey(OrchestrationV2ThreadFamilyCursor),
+  /** Reads only these threads, so an absent one is archived, deleted or unknown. */
+  threadIds: Schema.optionalKey(
+    Schema.Array(ThreadId).check(Schema.isMaxLength(THREAD_FAMILY_REQUEST_LIMIT)),
+  ),
   compactShell: Schema.optionalKey(Schema.Boolean),
   compactIds: Schema.optionalKey(Schema.Boolean),
 });
@@ -4864,12 +4889,15 @@ export type OrchestrationV2GetThreadFamilyInput = typeof OrchestrationV2GetThrea
 /**
  * The active threads that share the requested thread's `lineage.rootThreadId`: the root, its
  * forks, and their whole subagent trees, in any run state. An unknown thread has an empty family;
- * a deleted one still names its root.
+ * a deleted one still names its root. A `subagentLimit` page is complete only for the thread's own
+ * subagents, once `olderSubagents` is absent; it can still leave out forks and their subagents.
  */
 export const OrchestrationV2ThreadFamily = withCompactShellWire(
   Schema.Struct({
     snapshotSequence: NonNegativeInt,
     threads: Schema.Array(OrchestrationV2ThreadShell),
+    /** Reads the thread's subagents past this page. */
+    olderSubagents: Schema.optionalKey(OrchestrationV2ThreadFamilyCursor),
     compactShell: CompactShellMarker,
     idTable: IdTableMarker,
   }),
