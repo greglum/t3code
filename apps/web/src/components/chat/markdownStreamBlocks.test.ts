@@ -137,6 +137,12 @@ describe("splitMarkdownBlocks", () => {
     ]);
   });
 
+  it("numbers repeated headings after the same text was split without heading ids", () => {
+    const text = "## Install\n\nFirst.\n\n";
+    expect(splitMarkdownStreamBlocks(`${text}Next`, false)?.finished).toHaveLength(2);
+    expect(splitMarkdownBlocks(`${text}## Install`)).toBeNull();
+  });
+
   it("keeps earlier blocks split while an empty dash item streams in", () => {
     const intro = "## Review notes\n\n";
     const paragraph = "Preserve this sentence.\n\n";

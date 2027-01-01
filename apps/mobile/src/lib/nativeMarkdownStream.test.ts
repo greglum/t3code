@@ -54,6 +54,15 @@ const replies = {
     'src="https://example.com/a.png"> and https://example.com/b.',
     "Then https://example.com/c.",
   ].join("\n\n"),
+  "headings that web has to number": [
+    "## Fix parse_url & `src/a.ts`: see https://example.com/a_",
+    "Cost $5 in /tmp/b.ts.\n---",
+    "## Summary",
+    "- item\n\n  ## Summary",
+    "> Quote\n> ===",
+    "## Summary ![shot](/tmp/shot.png) costs $6",
+    "Done in /tmp/c.ts.",
+  ].join("\n\n"),
   "a path that only the whole reply's check finds": [
     "See /Users/me/x.ts[docs](https://x.dev/a).",
     "And /tmp/b.ts too.",
@@ -81,7 +90,12 @@ describe("nativeMarkdown", () => {
     }
   });
 
-  it("prepares a finished block once while the reply grows", () => {
+  it.each([
+    "",
+    "## Fix parse_url & tests\n\n",
+    "## Summary\n\nOne.\n\n## Summary\n\n",
+    "Summary\n---\n\n",
+  ])("prepares a finished block once while the reply grows after %j", (heading) => {
     let labelled = 0;
     const options: NativeMarkdownOptions = {
       fileLink,
@@ -91,7 +105,7 @@ describe("nativeMarkdown", () => {
         return href;
       },
     };
-    const reply = "![shot](/tmp/shot.png)\n\nThe next paragraph is still being written";
+    const reply = `${heading}![shot](/tmp/shot.png)\n\nThe next paragraph is still being written`;
     for (let end = reply.indexOf("The") + 1; end <= reply.length; end += 1) {
       nativeMarkdown(reply.slice(0, end), options);
     }
