@@ -35,15 +35,11 @@ const EMPTY_READS: ReadonlyArray<OrchestrationV2ThreadFamily> = [];
 // A page stays under half a second on a 1.6 Mbps link.
 const FAMILY_PAGE_SIZE = 100;
 
-/** A family's subagents that no page has read yet, and how the next page's read is going. */
-export interface OlderSubagents {
-  readonly count: number;
-  readonly status: "ready" | "pending" | "failed";
-  /** The pages read so far, and the cursor the unread ones start from. */
+interface FamilyPages {
   readonly reads: ReadonlyArray<OrchestrationV2ThreadFamily> | null;
+  /** Where the subagents no page has read yet start, and how the next page's read is going. */
   readonly next: OrchestrationV2GetThreadFamilyInput["before"];
-}
-interface FamilyPages extends OlderSubagents {
+  readonly status: "ready" | "pending" | "failed";
   /** The reads before a reconnect, shown until as many pages are read again. */
   readonly held: ReadonlyArray<OrchestrationV2ThreadFamily>;
 }
@@ -248,38 +244,35 @@ export function createThreadFamilyAtoms<R, ER, E>(
       const wanted = get(olderPagesAtom(key));
       const first = selectEnvironmentQueryData(get(familyAtom(key)));
       if (first === null) {
-        return { reads: null, held, count: 0, status: "ready", next: undefined };
+        return { reads: null, held, status: "ready", next: undefined };
       }
       const reads = [first];
       let older = first.olderSubagents;
-      let status: OlderSubagents["status"] = "ready";
+      let status: FamilyPages["status"] = "ready";
       for (let index = 0; index < wanted && older !== undefined; index += 1) {
-        const result = get(
-          readFor(environmentId, { ...firstPage(threadId), before: older.before }),
-        );
+        const result = get(readFor(environmentId, { ...firstPage(threadId), before: older }));
         const page = selectEnvironmentQueryData(result);
         if (page === null) {
           status = threadFamilyRead(result) === "failed" ? "failed" : "pending";
           break;
         }
         reads.push(page);
-        const { before } = older;
         const next = page.olderSubagents;
         // A cursor that did not move would read the same page again, so it ends the paging.
         older =
-          next?.before.threadId === before.threadId && next.before.updatedAt === before.updatedAt
+          next?.threadId === older.threadId && next.updatedAt === older.updatedAt
             ? undefined
             : next;
       }
       const shown = status === "pending" && held.length > reads.length ? held : reads;
-      return { reads: shown, held: shown, count: older?.count ?? 0, status, next: older?.before };
+      return { reads: shown, held: shown, status, next: older };
     }).pipe(Atom.withLabel(`environment-thread-family-pages:${key}`));
   });
   const hasOlderSubagentsAtom = Atom.family((key: string) =>
     Atom.make(
       (get) =>
         get(mountsAtom(parseFamilyKey(key)[0])).has(`family:${key}`) &&
-        get(familyPagesAtom(key)).count > 0,
+        get(familyPagesAtom(key)).next !== undefined,
     ),
   );
   /** Reads the next page of a thread's older subagents, or a failed one again. */
@@ -289,7 +282,6 @@ export function createThreadFamilyAtoms<R, ER, E>(
     threadId: ThreadId,
   ) => {
     const key = familyKey(environmentId, threadId);
-    retryChildReads(registry, environmentId, threadId);
     const { status, next } = registry.get(familyPagesAtom(key));
     if (next === undefined || status === "pending") return;
     if (status === "failed") {
@@ -313,7 +305,9 @@ export function createThreadFamilyAtoms<R, ER, E>(
       const failed: ReadonlyArray<ThreadId>[] = [];
       const { reads: pages, status: pagesStatus } = get(familyPagesAtom(key));
       const resumed = get(resumedAtom(environmentId));
-      if (pages?.[0]?.olderSubagents !== undefined && subagentsSourceAtom !== undefined) {
+      // With every page read, a child in none of them is gone, so no lookup is left to wait for.
+      const partial = pagesStatus !== "ready" || pages?.at(-1)?.olderSubagents !== undefined;
+      if (pages !== null && partial && subagentsSourceAtom !== undefined) {
         const known = new Set(batches.flatMap(({ threadIds }) => threadIds));
         for (const page of pages) for (const thread of page.threads) known.add(thread.id);
         const missing = new Set<ThreadId>();
@@ -334,12 +328,10 @@ export function createThreadFamilyAtoms<R, ER, E>(
             };
           },
         );
-      } else if (!resumed) {
+      } else if (pages !== null || !resumed) {
         batches = [];
       }
-      // With every page read, a child in none of them is gone whatever its own lookup said.
-      const allRead = pagesStatus === "ready" && pages?.at(-1)?.olderSubagents === undefined;
-      if (failed.length > 0 && !allRead) status = "failed";
+      if (failed.length > 0) status = "failed";
       const reads = batches.flatMap(({ read }) => (read === null ? [] : [read]));
       return { status, failed, reads };
     }).pipe(Atom.withLabel(`environment-thread-family-children:${key}`));
@@ -569,10 +561,12 @@ export function createThreadFamilyAtoms<R, ER, E>(
     /** Once settled, a child of a mounted thread that is missing from the merged rows is gone. */
     childReadsAtom: (environmentId: EnvironmentId, threadId: ThreadId) =>
       childReadsAtom(familyKey(environmentId, threadId)),
+    /** The pages read so far; `next` is there while older subagents are left to read. */
     olderSubagentsAtom: (
       environmentId: EnvironmentId,
       threadId: ThreadId,
-    ): Atom.Atom<OlderSubagents> => familyPagesAtom(familyKey(environmentId, threadId)),
+    ): Atom.Atom<Pick<FamilyPages, "next" | "status">> =>
+      familyPagesAtom(familyKey(environmentId, threadId)),
     /** Whether a mounted family has subagents left to read. Never starts a read itself. */
     hasOlderSubagentsAtom: (ref: ScopedThreadRef | null) =>
       ref === null

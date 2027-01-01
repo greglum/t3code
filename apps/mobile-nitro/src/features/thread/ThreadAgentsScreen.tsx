@@ -588,7 +588,7 @@ export function ThreadAgentsScreen(props?: { readonly inspector?: ThreadAgentsIn
       {/* A thread keeps every agent it ever started. Each top-level agent is a List cell of its
         own, so only the ones on screen are mounted; a card's cells join into one card. */}
       <ScrollPage lazy paddingHorizontal={20} paddingTop={8} paddingBottom={24}>
-        {sections.length === 0 && older.count === 0 ? (
+        {sections.length === 0 && older.next === undefined ? (
           <Text
             key="empty"
             fontSize={14}
@@ -645,7 +645,7 @@ export function ThreadAgentsScreen(props?: { readonly inspector?: ThreadAgentsIn
             });
           })
         )}
-        {older.count === 0 ? null : (
+        {older.next === undefined ? null : (
           <ForgeListMoreRow
             // A new key reads the next page, so a page that added no rows waits for a tap.
             key={`more:${overview.rows.length}`}

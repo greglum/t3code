@@ -23,7 +23,6 @@ import {
 } from "@t3tools/client-runtime/state/subagentRuntime";
 import {
   deriveThreadSubagentsOverview,
-  unlistedSubagentCount,
   type ThreadSubagentOverviewRow,
 } from "@t3tools/client-runtime/state/thread-subagents";
 import { subagentRequest, threadFamilyRead } from "@t3tools/client-runtime/state/threads";
@@ -868,6 +867,7 @@ export function ThreadSubagentsPanel({ threadRef }: { readonly threadRef: Scoped
     useAtomValue(threadFamilies.familyAtom(environmentId, threadId)),
   );
   const older = useAtomValue(threadFamilies.olderSubagentsAtom(environmentId, threadId));
+  const hasOlder = older.next !== undefined;
   const projection = useQuietThreadProjection(threadRef)?.projection ?? null;
   const currentShell = useQuietThreadShell(threadRef);
   const descendantShells = useDescendantSubagentShells(threadRef);
@@ -907,11 +907,10 @@ export function ThreadSubagentsPanel({ threadRef }: { readonly threadRef: Scoped
 
   const loadOlder = () =>
     threadFamilies.loadOlderSubagents(appAtomRegistry, environmentId, threadId);
-  const unlistedCount = unlistedSubagentCount({ overview, shells: descendantShells, older });
-  const totalCount = overview.totalCount + unlistedCount;
-  // Unread subagents are finished, but how each one ended is unknown.
+  // Unread subagents are finished, so until they load only the live counts are exact.
+  const totalCount = hasOlder ? `${overview.totalCount}+` : overview.totalCount;
   const statusSummary = summarizeSubagentStatuses(
-    unlistedCount === 0 ? overview.statuses : overview.statuses.filter(isActiveSubagentStatus),
+    hasOlder ? overview.statuses.filter(isActiveSubagentStatus) : overview.statuses,
     m,
   );
 
@@ -961,7 +960,7 @@ export function ThreadSubagentsPanel({ threadRef }: { readonly threadRef: Scoped
 
   if (hiddenKeys.has(threadKey(threadRef))) return null;
   // Every loaded row can be hidden, such as a rolled-back turn's, with older ones left to read.
-  if (overview.rows.length === 0 && older.count === 0) {
+  if (overview.rows.length === 0 && !hasOlder) {
     const loadingEmpty =
       familyReadState === "pending" ||
       (familyReadState !== "failed" &&
@@ -1070,7 +1069,7 @@ export function ThreadSubagentsPanel({ threadRef }: { readonly threadRef: Scoped
                 onEndReached={loadOlder}
               />
               {/* The list loads the next page itself, unless a page failed or added no rows. */}
-              {older.count > 0 ? (
+              {hasOlder ? (
                 <Button
                   size="xs"
                   variant="ghost-muted"
@@ -1110,7 +1109,7 @@ export function ThreadSubagentsPanel({ threadRef }: { readonly threadRef: Scoped
               {statusSummary}
               {statusSummary === "" ? null : " · "}
               {gt`${plural(
-                { count: totalCount },
+                { count: overview.totalCount },
                 {
                   one: part`${{ count: totalCount }} subagent`,
                   other: part`${{ count: totalCount }} subagents`,

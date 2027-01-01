@@ -4870,12 +4870,12 @@ export const OrchestrationV2GetThreadFamilyInput = Schema.Struct({
   /**
    * A family with more threads than this answers with a page: the thread, its newest subagents at
    * any depth, every ancestor of those, and the family's newest other threads. `olderSubagents`
-   * then says what is left. Live subagents outside the page are in the shell.
+   * then says where the rest starts. Live subagents outside the page are in the shell.
    */
   subagentLimit: Schema.optionalKey(
     Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: THREAD_FAMILY_REQUEST_LIMIT })),
   ),
-  /** With `subagentLimit`, the next page: an earlier page's `olderSubagents.before`. */
+  /** With `subagentLimit`, the next page: an earlier page's `olderSubagents`. */
   before: Schema.optionalKey(OrchestrationV2ThreadFamilyCursor),
   /** Reads only these threads, so an absent one is archived, deleted or unknown. */
   threadIds: Schema.optionalKey(
@@ -4896,10 +4896,8 @@ export const OrchestrationV2ThreadFamily = withCompactShellWire(
   Schema.Struct({
     snapshotSequence: NonNegativeInt,
     threads: Schema.Array(OrchestrationV2ThreadShell),
-    /** The thread's subagents past this page, and the cursor that reads them. */
-    olderSubagents: Schema.optionalKey(
-      Schema.Struct({ count: NonNegativeInt, before: OrchestrationV2ThreadFamilyCursor }),
-    ),
+    /** Reads the thread's subagents past this page. */
+    olderSubagents: Schema.optionalKey(OrchestrationV2ThreadFamilyCursor),
     compactShell: CompactShellMarker,
     idTable: IdTableMarker,
   }),

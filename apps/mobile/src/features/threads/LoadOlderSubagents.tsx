@@ -17,7 +17,7 @@ export const loadOlderSubagents = ({ environmentId, threadId }: Target) =>
 export function LoadOlderSubagents({ environmentId, threadId }: Target) {
   const gt = useGT();
   const older = useAtomValue(threadFamilies.olderSubagentsAtom(environmentId, threadId));
-  if (older.count === 0) return null;
+  if (older.next === undefined) return null;
   return (
     <View className="items-center py-4">
       <Button

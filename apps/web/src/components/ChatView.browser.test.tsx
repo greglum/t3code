@@ -2153,60 +2153,71 @@ it("keeps an unused side chat with an unsent draft when closing its tab", async 
   );
 });
 
-it("keeps the way back to older subagents while a rolled-back one is open beside the chat", async () => {
-  await page.viewport(1400, 900);
-  const history = threadWithHistory("parent-family", 2);
-  const open = { ...threadWithHistory("rolled-back-child", 1), providerSubagentOf: history.id };
-  const older = { ...threadWithHistory("older-child", 1), providerSubagentOf: history.id };
-  const parent = {
-    ...history,
-    runs: history.runs.map((run, index) =>
-      index === 1 ? { ...run, status: "rolled_back" as const } : run,
-    ),
-    subagents: [
-      {
-        id: NodeId.make("task"),
-        threadId: history.id,
-        runId: history.runs[1]!.id,
-        parentNodeId: NodeId.make("turn"),
-        origin: "provider_native" as const,
-        createdBy: "agent" as const,
-        driver: ProviderDriverKind.make("codex"),
-        providerInstanceId: ProviderInstanceId.make("codex"),
-        providerThreadId: null,
-        childThreadId: open.id,
-        nativeTaskRef: null,
-        prompt: "Check the tests",
-        title: null,
-        model: null,
-        status: "completed" as const,
-        result: null,
-        startedAt: null,
-        completedAt: null,
-        updatedAt: DateTime.makeUnsafe(0),
-      },
-    ],
-  };
-  using _environment = installFakeEnvironment([
-    parent,
-    { ...open, olderSettled: true },
-    { ...older, olderSettled: true },
-  ]);
-  // A large family's page has only the asked thread, its ancestors and its own subagents.
-  using _family = answerRpc(
-    ORCHESTRATION_V2_WS_METHODS.getThreadFamily,
-    ({ threadId }: { readonly threadId: ThreadId }) =>
-      familyOf(threadId).pipe(
-        Effect.map((family) => ({
-          ...family,
-          threads: family.threads.filter(({ id }) => threadId === parent.id || id !== older.id),
-        })),
+// A small family, or any from an older server, comes whole. A large one's page can leave out the
+// open subagent, which then needs a read of its own.
+it.each([
+  { reply: "whole", omitted: null, reads: ["parent-family"] },
+  { reply: "a page", omitted: "rolled-back-child", reads: ["parent-family", "rolled-back-child"] },
+])(
+  "keeps the way back to older subagents from a side tab when the family is $reply",
+  async (family) => {
+    await page.viewport(1400, 900);
+    const history = threadWithHistory("parent-family", 2);
+    const open = { ...threadWithHistory("rolled-back-child", 1), providerSubagentOf: history.id };
+    const older = { ...threadWithHistory("older-child", 1), providerSubagentOf: history.id };
+    const parent = {
+      ...history,
+      runs: history.runs.map((run, index) =>
+        index === 1 ? { ...run, status: "rolled_back" as const } : run,
       ),
-  );
-  await using _app = await openApp(`/${ENVIRONMENT_ID}/${parent.id}`);
-  await expect.element(page.getByText(`Answer 0 for ${parent.id}.`)).toBeVisible();
-  const parentRef = scopeThreadRef(ENVIRONMENT_ID, parent.id);
-  act(() => useRightPanelStore.getState().openThread(parentRef, open.id));
-  await expect.element(page.getByText(`Answer 0 for ${open.id}.`)).toBeVisible();
-  await expect.element(page.getByRole("button", { name: "Back to subagents" })).toBeVisible();
-});
+      subagents: [
+        {
+          id: NodeId.make("task"),
+          threadId: history.id,
+          runId: history.runs[1]!.id,
+          parentNodeId: NodeId.make("turn"),
+          origin: "provider_native" as const,
+          createdBy: "agent" as const,
+          driver: ProviderDriverKind.make("codex"),
+          providerInstanceId: ProviderInstanceId.make("codex"),
+          providerThreadId: null,
+          childThreadId: open.id,
+          nativeTaskRef: null,
+          prompt: "Check the tests",
+          title: null,
+          model: null,
+          status: "completed" as const,
+          result: null,
+          startedAt: null,
+          completedAt: null,
+          updatedAt: DateTime.makeUnsafe(0),
+        },
+      ],
+    };
+    using _environment = installFakeEnvironment([
+      parent,
+      { ...open, olderSettled: true },
+      { ...older, olderSettled: true },
+    ]);
+    const reads: ThreadId[] = [];
+    using _family = answerRpc(
+      ORCHESTRATION_V2_WS_METHODS.getThreadFamily,
+      ({ threadId }: { readonly threadId: ThreadId }) => {
+        reads.push(threadId);
+        return familyOf(threadId).pipe(
+          Effect.map((whole) => ({
+            ...whole,
+            threads: whole.threads.filter(({ id }) => id === threadId || id !== family.omitted),
+          })),
+        );
+      },
+    );
+    await using _app = await openApp(`/${ENVIRONMENT_ID}/${parent.id}`);
+    await expect.element(page.getByText(`Answer 0 for ${parent.id}.`)).toBeVisible();
+    const parentRef = scopeThreadRef(ENVIRONMENT_ID, parent.id);
+    act(() => useRightPanelStore.getState().openThread(parentRef, open.id));
+    await expect.element(page.getByText(`Answer 0 for ${open.id}.`)).toBeVisible();
+    await expect.element(page.getByRole("button", { name: "Back to subagents" })).toBeVisible();
+    await expect.poll(() => reads).toEqual(family.reads);
+  },
+);

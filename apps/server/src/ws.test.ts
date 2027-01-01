@@ -4050,9 +4050,9 @@ it.effect("getThreadFamily pages a large family without losing a row or a row's 
         const parentId = thread.lineage.parentThreadId;
         assert.isTrue(parentId === null || ids.has(parentId));
       }
-      assert.strictEqual(page.olderSubagents?.count ?? 0, whole.threads.length - seen.size);
+      assert.strictEqual(page.olderSubagents === undefined, seen.size === whole.threads.length);
       if (page.olderSubagents === undefined) break;
-      page = yield* read({ subagentLimit: 3, before: page.olderSubagents.before });
+      page = yield* read({ subagentLimit: 3, before: page.olderSubagents });
     }
     assert.deepEqual([...seen].toSorted(), whole.threads.map((thread) => thread.id).toSorted());
 

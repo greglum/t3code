@@ -16015,18 +16015,12 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       if (last === undefined) return { threadIds };
       // Ancestors already sent with this page or an earlier one are not left to read.
       const sent = withAncestors(subagents.slice(0, start + page.length));
-      const count = subagents.filter((member) => !sent.has(member.thread_id)).length;
-      return {
-        threadIds,
-        ...(count === 0
-          ? {}
-          : {
-              olderSubagents: {
-                count,
-                before: { updatedAt: last.updated_at, threadId: last.thread_id },
-              },
-            }),
-      };
+      return subagents.every((member) => sent.has(member.thread_id))
+        ? { threadIds }
+        : {
+            threadIds,
+            olderSubagents: { updatedAt: last.updated_at, threadId: last.thread_id },
+          };
     }, Effect.mapError(shellSnapshotReadError));
 
     const getThreadShell: ProjectionStoreV2Shape["getThreadShell"] = (threadId) =>

@@ -38,9 +38,10 @@ import {
 import { useQuietThreadProjection, useQuietThreadShell } from "../../state/entities";
 import { providersIgnoringCheckedAtAtom } from "../../state/server";
 import { orchestrationEnvironment } from "../../state/orchestration";
+import { useEnvironmentQuery } from "../../state/query";
 import { useEnvironmentScope } from "../../state/session";
 import { useEnvironmentShellStatus } from "../../state/shell";
-import { threadEnvironment, useEnvironmentThread } from "../../state/threads";
+import { threadEnvironment, threadFamilies, useEnvironmentThread } from "../../state/threads";
 import {
   isThreadRouteSnapshotAuthoritative,
   resolveThreadRouteRenderState,
@@ -180,9 +181,18 @@ export default function SideThreadPane(props: {
     shell === null ? parentRef.environmentId : null,
     shell === null ? threadId : null,
   );
-  useOpenThreadFamily(threadRef, bootstrapComplete && shell === null);
-  // The read above leaves out the parent's other subagents, which the parent's view needs.
-  useOpenThreadFamily(parentRef, bootstrapComplete && shell === null);
+  const missing = bootstrapComplete && shell === null;
+  useOpenThreadFamily(parentRef, missing);
+  const { data: parentFamily, error: parentFamilyError } = useEnvironmentQuery(
+    missing ? threadFamilies.familyAtom(parentRef.environmentId, parentRef.threadId) : null,
+  );
+  // That read usually has this thread too. A large family's page can leave it out.
+  useOpenThreadFamily(
+    threadRef,
+    parentFamily === null
+      ? parentFamilyError !== null
+      : !parentFamily.threads.some(({ id }) => id === threadId),
+  );
   const renderState = resolveThreadRouteRenderState({
     bootstrapComplete,
     serverThreadExists: shell !== null,
