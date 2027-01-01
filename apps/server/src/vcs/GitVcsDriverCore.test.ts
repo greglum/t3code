@@ -7934,7 +7934,7 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
         }),
     );
 
-    it.effect("Windows ref snapshots skip private checkpoints but keep HEAD and custom refs", () =>
+    it.effect("ref snapshots skip private checkpoints but keep HEAD and custom refs", () =>
       Effect.gen(function* () {
         const cwd = yield* makeTmpDir();
         yield* initRepoWithCommit(cwd);
@@ -7961,12 +7961,24 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
           ),
         );
         const driver = yield* makeGitVcsDriverCore().pipe(
-          Effect.provideService(HostProcess.Platform, "win32"),
           Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
         );
         const snapshot = driver.readStatusRefreshRefs(cwd);
         const before = yield* snapshot;
         assert.isNotNull(before);
+        const privateRefs = "refs/t3/orchestration-v2/checkpoints";
+        // One ref can have the name of the checkpoint directory.
+        yield* git(cwd, ["update-ref", privateRefs, first]);
+        assert.include(yield* snapshot, `${privateRefs}\n`);
+        yield* git(cwd, ["update-ref", "-d", privateRefs]);
+        // Git 2.54 can read refs from another store, so this needs the listing that starts at HEAD.
+        const otherStore = yield* snapshot.pipe(
+          Effect.provideService(HostProcess.Environment, {
+            ...(yield* HostProcess.Environment),
+            GIT_REFERENCE_BACKEND: "files",
+          }),
+        );
+        assert.include(otherStore, `${first} HEAD\n`);
         yield* git(cwd, ["update-ref", "refs/t3/orchestration-v2/checkpoints/thread/turn", first]);
         assert.equal(yield* snapshot, before);
         const customRefs = [
@@ -7980,6 +7992,9 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
         yield* git(cwd, ["pack-refs", "--all"]);
         assert.equal(yield* snapshot, loose);
         yield* git(cwd, ["update-ref", "refs/t3/orchestration-v2/checkpoints/thread/next", first]);
+        assert.equal(yield* snapshot, loose);
+        // Git warns about a broken ref it reads, which rejects the snapshot.
+        NodeFS.writeFileSync(NodePath.join(cwd, ".git", privateRefs, "broken"), "junk");
         assert.equal(yield* snapshot, loose);
 
         yield* git(cwd, ["checkout", "-b", "same-commit"]);
