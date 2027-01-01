@@ -531,6 +531,7 @@ export function createEnvironmentThreadShellAtoms(input: {
   ) => Atom.Atom<{
     readonly status: ThreadFamilyRead;
     readonly subagents: ThreadStructure["subagents"];
+    readonly unanswered: ReadonlySet<ThreadId>;
   }>;
   readonly subagentsSourceAtom?: (
     ref: ScopedThreadRef,
@@ -1509,7 +1510,8 @@ export function createEnvironmentThreadShellAtoms(input: {
         lookups?.status ??
         threadFamilyRead(get(input.threadFamilyAtom(ref.environmentId, ref.threadId)));
       const previous = Option.getOrNull(get.self<ReadonlySet<ThreadId> | null>());
-      const removals = read === "settled" ? null : get(removalsAtom(ref.environmentId));
+      const proven = (id: ThreadId) => read === "settled" && !lookups?.unanswered.has(id);
+      const removals = get(removalsAtom(ref.environmentId));
       const source = lookups ?? get(input.subagentsSourceAtom(ref));
       if (!source?.subagents.length) return read === "settled" ? null : previous;
       const present = new Set(get(descendantSubagentsAtomFamily(key)).map((shell) => shell.id));
@@ -1517,7 +1519,7 @@ export function createEnvironmentThreadShellAtoms(input: {
       for (const { childThreadId, status } of source.subagents) {
         if (
           childThreadId !== null &&
-          (removals === null || removals.has(childThreadId) || previous?.has(childThreadId)) &&
+          (proven(childThreadId) || removals.has(childThreadId) || previous?.has(childThreadId)) &&
           !present.has(childThreadId) &&
           !isOrchestrationV2WorkActive(status)
         ) {

@@ -138,6 +138,7 @@ function resolveThreadLineageWindow<Row>(
 
 function ThreadLineageRowList(props: {
   readonly hiddenCount: number;
+  readonly failed?: boolean | undefined;
   readonly onShowMore: () => void;
   readonly children: ReactNode;
 }) {
@@ -168,9 +169,13 @@ function ThreadLineageRowList(props: {
           className={`flex h-8 w-full cursor-pointer items-center rounded-lg ${THREAD_DETAILS_PANEL_ROW_CONTENT_CLASS} text-sm font-medium text-muted-foreground/70 hover:bg-black/[0.055] hover:text-foreground/80 dark:hover:bg-white/[0.075]`}
         >
           <PlusIcon aria-hidden className="size-4 shrink-0" />
-          <T>
-            Show <Var>{Math.min(props.hiddenCount, THREAD_LINEAGE_PAGE_COUNT)}</Var> more
-          </T>
+          {props.failed ? (
+            <T>Retry</T>
+          ) : (
+            <T>
+              Show <Var>{Math.min(props.hiddenCount, THREAD_LINEAGE_PAGE_COUNT)}</Var> more
+            </T>
+          )}
         </button>
       ) : null}
     </>
@@ -195,6 +200,7 @@ function ThreadLineageGroup<Row extends LineageRow>(props: {
   readonly rows: ReadonlyArray<Row>;
   /** Reads rows past `rows`; the group's counts are then minimums. */
   readonly onLoadMore?: (() => void) | undefined;
+  readonly loadFailed?: boolean | undefined;
   readonly expanded: boolean;
   readonly onExpandedChange?: ((expanded: boolean) => void) | undefined;
   readonly children: (rows: ReadonlyArray<Row>) => ReactNode;
@@ -207,7 +213,7 @@ function ThreadLineageGroup<Row extends LineageRow>(props: {
     const status = lineageRowStatus(row);
     return status === "failed" || status === "error";
   }).length;
-  if (props.rows.length === 0) return null;
+  if (props.rows.length === 0 && !props.onLoadMore) return null;
   const orMore = props.onLoadMore ? "+" : "";
   return (
     <div>
@@ -231,7 +237,7 @@ function ThreadLineageGroup<Row extends LineageRow>(props: {
               </T>
             </SectionHeaderStatus>
           ) : null}
-          {expanded ? null : (
+          {expanded || props.rows.length === 0 ? null : (
             <span className="shrink-0 text-xs font-normal tabular-nums text-muted-foreground">
               {`${props.rows.length}${orMore}`}
             </span>
@@ -249,9 +255,10 @@ function ThreadLineageGroup<Row extends LineageRow>(props: {
       {expanded ? (
         <ThreadLineageRowList
           hiddenCount={props.onLoadMore ? Infinity : hiddenCount}
+          failed={props.loadFailed}
           onShowMore={() => {
             setVisibleCount((count) => count + THREAD_LINEAGE_PAGE_COUNT);
-            if (hiddenCount <= THREAD_LINEAGE_PAGE_COUNT) props.onLoadMore?.();
+            if (props.loadFailed || hiddenCount <= THREAD_LINEAGE_PAGE_COUNT) props.onLoadMore?.();
           }}
         >
           {props.children(visibleRows)}
@@ -570,7 +577,9 @@ export const ThreadRelationshipsPanel = memo(function ThreadRelationshipsPanel(p
   const relationshipShells = useThreadRelationshipShells(ref);
   const threadHasSubagents = useThreadHasSubagents(ref);
   const excludedChildIds = useExcludedSubagentIds(ref);
-  const hasOlderSubagents = useAtomValue(threadFamilies.hasOlderSubagentsAtom(ref));
+  const older = useAtomValue(
+    threadFamilies.olderSubagentsAtom(props.environmentId, props.threadId),
+  );
   const hiddenKeys = useHiddenThreadKeys();
   const hidingAnywhere = useAnyEnvironmentHiding();
   const allProjects = useProjects();
@@ -791,6 +800,7 @@ export const ThreadRelationshipsPanel = memo(function ThreadRelationshipsPanel(p
     label: string | null;
     rows: ReadonlyArray<LineageRow>;
     onLoadMore?: (() => void) | undefined;
+    loadFailed?: boolean;
     expanded: boolean;
   }> = [
     { id: "related", label: null, rows: related, expanded: true },
@@ -799,10 +809,16 @@ export const ThreadRelationshipsPanel = memo(function ThreadRelationshipsPanel(p
       id: "previous",
       label: gt`Previous agents`,
       rows: [...previous, ...remotePrevious],
-      onLoadMore: hasOlderSubagents
-        ? () =>
-            threadFamilies.loadOlderSubagents(appAtomRegistry, props.environmentId, props.threadId)
-        : undefined,
+      onLoadMore:
+        older.next === undefined
+          ? undefined
+          : () =>
+              threadFamilies.loadOlderSubagents(
+                appAtomRegistry,
+                props.environmentId,
+                props.threadId,
+              ),
+      loadFailed: older.next !== undefined && older.status === "failed",
       expanded: previousExpanded,
     },
   ];

@@ -398,59 +398,104 @@ describe("createThreadFamilyAtoms", () => {
       // A child the parent names but no page has comes by id, with its real status. Older
       // transcript pages name more children, and only those are asked for.
       const childReads = families.childReadsAtom(TARGET.environmentId, parent.id);
+      const unanswered = () => [...registry.get(childReads).unanswered];
       const lookupAnswers = AtomRegistry.toStream(registry, childReads).pipe(
-        Stream.filter(({ status }) => status !== "pending"),
+        Stream.filter(({ unanswered, failed }) => unanswered.size === failed.flat().length),
         Stream.runHead,
       );
       setChildren("idle-child", "resumed");
-      expect(registry.get(childReads).status).toBe("pending");
+      expect(unanswered()).toEqual(["resumed"]);
       yield* Queue.offer(
         replies,
         Effect.succeed({ snapshotSequence: 6, threads: [row("resumed")] }),
       );
       yield* lookupAnswers;
       expect(asked.at(-1)?.threadIds).toEqual(["resumed"]);
-      expect(registry.get(childReads).status).toBe("settled");
+      expect(unanswered()).toEqual([]);
       expect(mergedIds()).toEqual(["parent", "idle-child", "resumed"]);
 
-      // A failed lookup says so, hides nobody, and mounting the family asks again.
+      // A failed lookup offers the same Retry as a failed page and hides nobody. It does not hold
+      // back what another lookup proved.
       const failed = Effect.fail(new OrchestrationV2GetShellSnapshotError({ message: "failed" }));
       setChildren("idle-child", "resumed", "gone");
       yield* Queue.offer(replies, failed);
       yield* lookupAnswers;
       expect(asked.at(-1)?.threadIds).toEqual(["gone"]);
-      expect(registry.get(childReads).status).toBe("failed");
       expect(registry.get(gone)).toBeNull();
+      expect(registry.get(older)).toMatchObject({ next: before, status: "failed" });
+      setChildren("idle-child", "resumed", "gone", "deleted");
+      yield* Queue.offer(replies, Effect.succeed({ snapshotSequence: 6, threads: [] }));
+      yield* lookupAnswers;
+      expect(asked.at(-1)?.threadIds).toEqual(["deleted"]);
+      expect([...registry.get(gone)!]).toEqual(["deleted"]);
 
+      // Retry asks for the failed lookup again, next to the page it loads.
       loadOlder();
       expect(registry.get(older).status).toBe("pending");
-      yield* Queue.offer(replies, failed);
+      expect(unanswered()).toEqual(["gone"]);
+      yield* Queue.offerAll(replies, [failed, failed]);
       yield* olderSettles;
       expect(registry.get(older)).toMatchObject({ next: before, status: "failed" });
       expect(mergedIds()).toEqual(["parent", "idle-child", "resumed"]);
 
-      // With every page read, a child in none of them is gone. A lookup still out settles nothing.
-      families.mount(registry, TARGET.environmentId, parent.id)();
-      expect(registry.get(childReads).status).toBe("pending");
+      // With every page read, a child in none of them is gone, even with its lookup still out.
+      setChildren("idle-child", "resumed", "gone");
       loadOlder();
+      expect(unanswered()).toEqual(["gone"]);
       yield* Queue.offerAll(replies, [
         Effect.never,
         Effect.succeed({ snapshotSequence: 6, threads: [row("older-child"), row("resumed")] }),
       ]);
       yield* olderSettles;
-      expect(registry.get(childReads).status).toBe("settled");
+      expect(unanswered()).toEqual([]);
       expect([...registry.get(gone)!]).toEqual(["gone"]);
       expect(registry.get(older)).toMatchObject({ next: undefined, status: "ready" });
       expect(registry.get(families.hasOlderSubagentsAtom(ref))).toBe(false);
       expect(mergedIds()).toEqual(["parent", "idle-child", "older-child", "resumed"]);
       const settledReads = asked.length;
       setChildren("oldest", "idle-child", "resumed", "gone");
-      expect(registry.get(childReads).status).toBe("settled");
+      expect(unanswered()).toEqual([]);
       expect(asked).toHaveLength(settledReads);
 
-      // A cursor that does not move ends the paging instead of reading one page forever.
+      // A reconnect keeps the rows, so it keeps saying that older ones exist. Retry after a failed
+      // first page reads that page again, not the one after the old cursor.
+      const later = {
+        updatedAt: "2026-09-01T00:00:00.000Z",
+        threadId: ThreadId.make("older-child"),
+      };
+      const secondPage = {
+        snapshotSequence: 6,
+        threads: [row("older-child")],
+        olderSubagents: later,
+      };
       setChildren();
       registry.set(shellState, AsyncResult.success(shellAt(4)));
+      yield* Queue.offerAll(replies, [Effect.succeed(firstPage), Effect.succeed(secondPage)]);
+      yield* settle;
+      yield* olderSettles;
+      expect(registry.get(older)).toMatchObject({ next: later, status: "ready" });
+      // A session replaced within one generation refreshes the read it already has.
+      families.refresh(registry, TARGET.environmentId, parent.id);
+      yield* Queue.offer(replies, failed);
+      yield* settle;
+      expect(registry.get(older)).toMatchObject({ next: later, status: "failed" });
+      registry.set(shellState, AsyncResult.success({ ...shellAt(5), resumedFromCache: true }));
+      expect(registry.get(older)).toMatchObject({ next: later, status: "pending" });
+      yield* Queue.offer(replies, failed);
+      yield* settle;
+      expect(mergedIds()).toEqual(["parent", "idle-child", "older-child"]);
+      expect(registry.get(older)).toMatchObject({ next: later, status: "failed" });
+      expect(registry.get(families.hasOlderSubagentsAtom(ref))).toBe(true);
+      const beforeRetry = asked.length;
+      loadOlder();
+      yield* Queue.offerAll(replies, [Effect.succeed(firstPage), Effect.succeed(secondPage)]);
+      yield* settle;
+      yield* olderSettles;
+      expect(asked.slice(beforeRetry).map((input) => input.before)).toEqual([undefined, before]);
+      expect(registry.get(older)).toMatchObject({ next: later, status: "ready" });
+
+      // A cursor that does not move ends the paging instead of reading one page forever.
+      registry.set(shellState, AsyncResult.success(shellAt(6)));
       yield* Queue.offer(replies, Effect.succeed(firstPage));
       yield* Queue.offer(replies, Effect.succeed(firstPage));
       yield* settle;
@@ -460,7 +505,7 @@ describe("createThreadFamilyAtoms", () => {
       expect(registry.get(older)).toMatchObject({ next: undefined, status: "ready" });
 
       // A page without `olderSubagents` can still leave out forks and their subagents.
-      registry.set(shellState, AsyncResult.success(shellAt(5)));
+      registry.set(shellState, AsyncResult.success(shellAt(7)));
       yield* Queue.offer(replies, Effect.succeed({ snapshotSequence: 8, threads: [child] }));
       yield* settle;
       yield* Queue.offer(

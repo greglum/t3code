@@ -1068,7 +1068,7 @@ export function ThreadSubagentsPanel({ threadRef }: { readonly threadRef: Scoped
                 onEndReached={loadOlder}
               />
               {/* The list loads the next page itself, unless a page failed or added no rows. */}
-              {hasOlder ? (
+              {hasOlder && familyReadState !== "failed" ? (
                 <Button
                   size="xs"
                   variant="ghost-muted"
