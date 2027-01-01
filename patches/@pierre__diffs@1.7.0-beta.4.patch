@@ -502,7 +502,7 @@ index b4c280390b52434f63fbe7916d81b150d9006fb4..ea104eb008371bc0c55877df2f8721ae
  		const contentElement = this.#contentElement;
  		if (contentElement == null || !contentElement.isConnected) return;
  		const div = h("div", {
-@@ -3752,7 +3874,33 @@ var Editor = class {
+@@ -3752,7 +3874,34 @@ var Editor = class {
  			starts.push(0);
  			let lastTop = measureGrapheme(0).top;
  			let searchStart = 1;
@@ -515,7 +515,8 @@ index b4c280390b52434f63fbe7916d81b150d9006fb4..ea104eb008371bc0c55877df2f8721ae
 +				if (isChunked) {
 +					const textStart = starts.at(-1);
 +					const chunk = /^[A-Za-z\d"'([{][\t -~\xa0-\xac\xae-\u024f]*/.exec(lineText.slice(textStart, textStart + 1024))?.[0];
-+					if (chunk !== void 0) {
++					// A run shorter than about three rows saves too little to be worth measuring.
++					if (chunk?.length >= Math.min(1024, 3 * divRect.width / this.#metrics.ch)) {
 +						const isLineEnd = textStart + chunk.length === lineText.length;
 +						const offsets = this.#measureWrapOffsets(chunk);
 +						// Rows this wide are faster to find in the whole line.
@@ -536,7 +537,7 @@ index b4c280390b52434f63fbe7916d81b150d9006fb4..ea104eb008371bc0c55877df2f8721ae
  				let low = searchStart;
  				let high = graphemeCount;
  				while (low < high) {
-@@ -3770,7 +3918,6 @@ var Editor = class {
+@@ -3770,7 +3919,6 @@ var Editor = class {
  			const offsets = new Uint32Array(starts.length + 1);
  			for (let i = 0; i < starts.length; i++) offsets[i] = starts[i];
  			offsets[starts.length] = lineText.length;
