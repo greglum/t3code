@@ -434,6 +434,46 @@ describe("source file focus", () => {
     await vi.waitFor(() => expect(content.textContent).toContain("const bravo = 2;xy"));
   });
 
+  it("draws the caret on the last row at the end of a long wrapped line", async () => {
+    using _settings = setup();
+    await preloadHighlighter({ themes: Object.values(DEFAULT_THEMES), langs: ["json"] });
+    const contents = JSON.stringify(
+      Array.from({ length: 900 }, (_, i) => `value ${i * 7919}${i % 300 ? "" : "漢"}`),
+    );
+    state.file = {
+      relativePath: "one.json",
+      contents,
+      byteLength: contents.length,
+      truncated: false,
+    };
+    await using screen = await render(
+      <div style={{ display: "flex", flexDirection: "column", width: 400, height: 400 }}>
+        {filePreview("one.json")}
+      </div>,
+    );
+    const root = await vi.waitFor(() => {
+      const shadow = screen.container.querySelector("diffs-container")?.shadowRoot;
+      expect(shadow?.querySelector('[data-content][contenteditable="true"]')).toBeTruthy();
+      return shadow!;
+    });
+    await selectSourceLines(root, 1, "");
+    await userEvent.keyboard(
+      isMacPlatform(navigator.platform) ? "{Meta>}{ArrowDown}{/Meta}" : "{Control>}{End}{/Control}",
+    );
+
+    await vi.waitFor(() => {
+      const line = root.querySelector('[data-line="1"]')!;
+      const text = document.createRange();
+      text.selectNodeContents(line);
+      const lastRow = [...text.getClientRects()].at(-1)!;
+      const caret = root.querySelector("[data-caret]")!.getBoundingClientRect();
+      expect(lastRow.top - line.getBoundingClientRect().top).toBeGreaterThan(1000);
+      expect(Math.abs((caret.top + caret.bottom - lastRow.top - lastRow.bottom) / 2)).toBeLessThan(
+        lastRow.height / 2,
+      );
+    });
+  });
+
   it("does not undo a reload from disk back over the reloaded file", async () => {
     using _settings = setup();
     await preloadHighlighter({ themes: Object.values(DEFAULT_THEMES), langs: ["typescript"] });
