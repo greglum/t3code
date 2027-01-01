@@ -100,6 +100,8 @@ import { windowsMountFor } from "../workspace/windowsDriveMount.ts";
 import { workspaceKey } from "../workspace/workspaceLease.ts";
 
 const CHECKPOINT_REFS_PREFIX_SLASH = `${CHECKPOINT_REFS_PREFIX}/`;
+// About 30,000 checkpoints. Each snapshot holds the whole file in memory.
+const PICKER_PACKED_REFS_MAX_BYTES = 4 * 1_048_576;
 
 function filterPrivateCheckpointRefs(stdout: string): string {
   if (!stdout.includes(CHECKPOINT_REFS_PREFIX_SLASH)) {
@@ -3687,12 +3689,11 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           ),
   });
 
-  // Excluding checkpoint matches from Git's output still walks their loose refs on Windows.
+  // Excluding checkpoint matches from Git's output still walks their loose refs.
   // Collect sibling prefixes, including custom ones, so Git can skip that directory entirely.
   // Untraced: readBranchPickerRefs' span covers both reads.
   const readPickerRefScope = Effect.fnUntraced(
     function* (cwd: string) {
-      if (hostPlatform !== "win32") return null;
       const layout = yield* resolveRepositoryPaths(cwd);
       if (!layout?.gitDir) return null;
       const head = yield* readCheckoutHead(cwd, layout);
@@ -3702,7 +3703,9 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       if (!detached && (yield* readCurrentBranchFromMetadata(cwd, layout, head)) === undefined)
         return null;
       const common = layout.gitCommonDir;
-      if (yield* fileSystem.exists(path.join(common, "reftable"))) return null;
+      // Reftable, or from Git 2.54 a directory elsewhere, can hold refs these folders do not show.
+      const config = yield* readBoundedMetadataFile(path.join(common, "config"), 1_048_576);
+      if (config === null || /refstorage/i.test(config)) return null;
       const prefixes = new Set([
         "refs/heads",
         "refs/remotes",
@@ -3727,10 +3730,19 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       // Packed refs can have no corresponding loose directory.
       const packed = yield* readBoundedMetadataFile(
         path.join(common, "packed-refs"),
-        1_048_576,
+        PICKER_PACKED_REFS_MAX_BYTES,
       ).pipe(Effect.catchReason("PlatformError", "NotFound", () => Effect.succeed("")));
       if (packed === null) return null;
-      for (const line of packed.split("\n")) {
+      // Git sorts this file, so checkpoints form one block. Cut it out before splitting: thousands
+      // of lines on every refresh hold up the event loop.
+      const first = packed.indexOf(` ${CHECKPOINT_REFS_PREFIX_SLASH}`);
+      const last = packed.lastIndexOf(` ${CHECKPOINT_REFS_PREFIX_SLASH}`);
+      const visible =
+        first !== -1 && /^# pack-refs with:.* sorted /.test(packed)
+          ? packed.slice(0, packed.lastIndexOf("\n", first) + 1) +
+            packed.slice(packed.indexOf("\n", last) + 1)
+          : packed;
+      for (const line of visible.split("\n")) {
         if (!line || line.startsWith("#") || line.startsWith("^")) continue;
         const ref = line.slice(line.indexOf(" ") + 1);
         if (ref.startsWith(CHECKPOINT_REFS_PREFIX_SLASH)) continue;
