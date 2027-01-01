@@ -24,7 +24,7 @@ import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import type * as EnvironmentRegistry from "../connection/registry.ts";
 import { EnvironmentRpcUnavailableError, request } from "../rpc/client.ts";
 import type { ThreadStructure } from "./models.ts";
-import { arrayElementsEqual, parseThreadKey, threadKey } from "./entities.ts";
+import { arrayElementsEqual, parseThreadKey, setElementsEqual, threadKey } from "./entities.ts";
 import { createEnvironmentQueryAtomFamily, selectEnvironmentQueryData } from "./runtime.ts";
 import type { EnvironmentShellState } from "./shell.ts";
 import { getShellArrayReplacementIndex, replaceShellArrayAt } from "./shellReducer.ts";
@@ -49,8 +49,12 @@ interface MountedRows {
   readonly rows: Atom.Atom<ReadonlyArray<OrchestrationV2ThreadFamily> | null>;
   readonly count: number;
 }
-type OlderSubagents = Pick<FamilyPages, "next" | "status">;
-const ALL_SUBAGENTS_READ: OlderSubagents = { next: undefined, status: "ready" };
+type OlderSubagents = Pick<FamilyPages, "next" | "status"> & Pick<ChildReads, "unanswered">;
+const ALL_SUBAGENTS_READ: OlderSubagents = {
+  next: undefined,
+  status: "ready",
+  unanswered: new Set(),
+};
 const NO_OLDER_SUBAGENTS = Atom.make(false);
 const EMPTY_MOUNTS: ReadonlyMap<string, MountedRows> = new Map();
 // Generation 0 is the cached shell from before this session's first authoritative snapshot. A read
@@ -163,7 +167,13 @@ export function createThreadFamilyAtoms<R, ER, E>(
       const state = shellStateValue(get(shellStateAtom(environmentId)));
       const generation = state?.generation ?? 0;
       return { generation, retained: state !== null && retainsFamilies(state) };
-    }).pipe(Atom.withLabel(`environment-shell-session:${environmentId}`)),
+    }).pipe(
+      // The shell state changes with every event.
+      Atom.withEquality<{ generation: number; retained: boolean }>(
+        (a, b) => a.generation === b.generation && a.retained === b.retained,
+      ),
+      Atom.withLabel(`environment-shell-session:${environmentId}`),
+    ),
   );
 
   // Read again after both a full snapshot and a cache resume.
@@ -289,11 +299,18 @@ export function createThreadFamilyAtoms<R, ER, E>(
     Atom.make((get): OlderSubagents => {
       if (!get(mountsAtom(parseFamilyKey(key)[0])).has(`family:${key}`)) return ALL_SUBAGENTS_READ;
       const { first, next, status } = get(familyPagesAtom(key));
-      // A page whose refresh failed keeps its old rows, and a child whose lookup failed shows the
-      // status its parent recorded. Both can be out of date.
-      const stale = first === "failed" || get(childReadsAtom(key)).failed.length > 0;
-      return { next, status: status === "ready" && stale ? "failed" : status };
-    }),
+      const { failed, unanswered } = get(childReadsAtom(key));
+      // A page whose refresh failed keeps its old rows, which can be out of date.
+      const stale = first === "failed" || failed.length > 0;
+      return { next, status: status === "ready" && stale ? "failed" : status, unanswered };
+    }).pipe(
+      Atom.withEquality<OlderSubagents>(
+        (a, b) =>
+          a.next === b.next &&
+          a.status === b.status &&
+          setElementsEqual(a.unanswered, b.unanswered),
+      ),
+    ),
   );
   const hasOlderSubagentsAtom = Atom.family((key: string) =>
     Atom.map(olderSubagentsAtom(key), ({ next }) => next !== undefined),
@@ -336,8 +353,8 @@ export function createThreadFamilyAtoms<R, ER, E>(
       // With every page read, a child in none of them is gone, so no lookup is left to wait for.
       const partial = pagesStatus !== "ready" || pages?.at(-1)?.olderSubagents !== undefined;
       if (pages !== null && partial) {
-        const known = new Set(batches.flatMap(({ threadIds }) => threadIds));
-        for (const page of pages) for (const thread of page.threads) known.add(thread.id);
+        const paged = new Set(pages.flatMap(({ threads }) => threads.map(({ id }) => id)));
+        const known = new Set([...paged, ...batches.flatMap(({ threadIds }) => threadIds)]);
         const missing = new Set<ThreadId>();
         for (const { childThreadId: id } of subagents) {
           if (id !== null && !known.has(id)) missing.add(id);
@@ -347,8 +364,9 @@ export function createThreadFamilyAtoms<R, ER, E>(
           ({ threadIds, read }) => {
             const result = get(readFor(environmentId, { threadId, threadIds }));
             const answer = threadFamilyRead(result);
-            if (answer !== "settled") for (const id of threadIds) unanswered.add(id);
-            if (answer === "failed") failed.push(threadIds);
+            const open = answer === "settled" ? [] : threadIds.filter((id) => !paged.has(id));
+            for (const id of open) unanswered.add(id);
+            if (answer === "failed" && open.length > 0) failed.push(threadIds);
             return {
               threadIds,
               read: selectEnvironmentQueryData(result) ?? (retained ? read : null),
@@ -588,7 +606,8 @@ export function createThreadFamilyAtoms<R, ER, E>(
       childReadsAtom(familyKey(environmentId, threadId)),
     /**
      * A mounted family's paging; `next` is there while older subagents are left to read, and
-     * `failed` means `loadOlderSubagents` has something to retry. Never starts a read itself.
+     * `failed` means `loadOlderSubagents` has something to retry. Nobody has confirmed yet how the
+     * `unanswered` children ended. Never starts a read itself.
      */
     olderSubagentsAtom: (environmentId: EnvironmentId, threadId: ThreadId) =>
       olderSubagentsAtom(familyKey(environmentId, threadId)),

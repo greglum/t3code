@@ -53,7 +53,7 @@ import {
 } from "./SubagentRow";
 import { SUBAGENT_TONE_TEXT_CLASS, SubagentStatusDot } from "./SubagentStatusDot";
 import { resolveSubagentRowPresentation } from "./threadAgentsPresentation";
-import { LoadOlderSubagents, loadOlderSubagents } from "./LoadOlderSubagents";
+import { LoadOlderSubagents, loadOlderSubagents, useOlderSubagents } from "./LoadOlderSubagents";
 import { useVisibleElapsedClock } from "./use-visible-second-clock";
 import { useSubagentStop } from "./useSubagentStop";
 import { MetaSeparator, ThreadWorkflowGroup } from "./ThreadWorkflowGroup";
@@ -286,9 +286,7 @@ export function ThreadAgentsSheet(props: ThreadAgentsSheetProps) {
   const { confirmDeleteThread } = useThreadListActions();
 
   useMountThreadFamily(target, "sheet");
-  const excludedChildIds = useAtomValue(environmentThreadShells.excludedSubagentIdsAtom(target));
-
-  const hasOlder = useAtomValue(threadFamilies.hasOlderSubagentsAtom(target));
+  const older = useOlderSubagents(target);
   const subagentsSource = useAtomValue(environmentThreadDetails.subagentsSourceAtom(target));
   const descendantShells = useAtomValue(environmentThreadShells.descendantSubagentsAtom(target));
   const parentShell = useQuietThreadShell(target)?.source ?? null;
@@ -312,7 +310,8 @@ export function ThreadAgentsSheet(props: ThreadAgentsSheetProps) {
     currentThreadId: target.threadId,
     projection: subagentsSource,
     shells: descendantShells,
-    excludedChildIds,
+    excludedChildIds: useAtomValue(environmentThreadShells.excludedSubagentIdsAtom(target)),
+    unansweredChildIds: older.unanswered,
     resolve: messages,
   });
   const reachSubagents = [
@@ -403,7 +402,7 @@ export function ThreadAgentsSheet(props: ThreadAgentsSheetProps) {
       nestedScrollEnabled
       data={listItems}
       ListEmptyComponent={
-        hasOlder ? null : (
+        older.next ? null : (
           <Text className="pt-6 text-center text-sm text-foreground-muted">
             <T>No agents yet</T>
           </Text>

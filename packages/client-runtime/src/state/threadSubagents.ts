@@ -41,6 +41,30 @@ function isGoneChildSubagent(
   );
 }
 
+/**
+ * A child can work again after its parent recorded how it ended. Until the lookup of its own thread
+ * answers, a recorded ending is unconfirmed, so the child shows as idle. A workflow's record is
+ * the only source of its status, so it stays.
+ */
+export function withUnconfirmedEndings<P extends Pick<Projection, "subagents">>(
+  projection: P,
+  unansweredChildIds: ReadonlySet<ThreadId> | undefined,
+  shells: ReadonlyArray<OrchestrationV2ThreadShell>,
+): P {
+  if (!unansweredChildIds?.size) return projection;
+  const shellIds = new Set(shells.map((shell) => shell.id));
+  const subagents = projection.subagents.map((subagent) =>
+    subagent.childThreadId !== null &&
+    unansweredChildIds.has(subagent.childThreadId) &&
+    !shellIds.has(subagent.childThreadId) &&
+    subagent.workflow === undefined &&
+    isTerminalSubagentStatus(subagent.status)
+      ? { ...subagent, status: "idle" as const, completedAt: null, result: null }
+      : subagent,
+  );
+  return { ...projection, subagents };
+}
+
 export interface SubagentThreadTarget {
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
@@ -490,11 +514,15 @@ export function deriveThreadSubagentsOverview(input: {
   readonly reopenedRemoteTaskIds?: ReadonlySet<NodeId> | undefined;
   readonly isThreadHidden?: ((threadId: ThreadId) => boolean) | undefined;
   readonly excludedChildIds?: ReadonlySet<ThreadId> | null;
+  readonly unansweredChildIds?: ReadonlySet<ThreadId>;
   readonly resolve?: M;
 }): ThreadSubagentsOverview {
   const resolve = input.resolve ?? mSource;
-  const { eligible, rolledBackOnlyChildThreadIds } = partitionProjectionSubagents(input.projection);
-  const focusRunId = resolveFocusSubagentRunId(input.projection, eligible);
+  const projection =
+    input.projection &&
+    withUnconfirmedEndings(input.projection, input.unansweredChildIds, input.shells);
+  const { eligible, rolledBackOnlyChildThreadIds } = partitionProjectionSubagents(projection);
+  const focusRunId = resolveFocusSubagentRunId(projection, eligible);
   const latestByChildThread = selectLatestSubagentsByChildThread(eligible);
   // Archived and deleted children leave the active shells, but the parent keeps its record. Only a
   // settled family read proves absence; a live child stays, since its record can precede its shell.

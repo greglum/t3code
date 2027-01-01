@@ -13,10 +13,13 @@ type Target = Pick<ScopedThreadRef, "environmentId" | "threadId">;
 export const loadOlderSubagents = ({ environmentId, threadId }: Target) =>
   threadFamilies.loadOlderSubagents(appAtomRegistry, environmentId, threadId);
 
+export const useOlderSubagents = ({ environmentId, threadId }: Target) =>
+  useAtomValue(threadFamilies.olderSubagentsAtom(environmentId, threadId));
+
 /** The list loads the next page itself, unless a page failed or added no rows. */
 export function LoadOlderSubagents({ environmentId, threadId }: Target) {
   const gt = useGT();
-  const older = useAtomValue(threadFamilies.olderSubagentsAtom(environmentId, threadId));
+  const older = useOlderSubagents({ environmentId, threadId });
   if (older.next === undefined) return null;
   return (
     <View className="items-center py-4">

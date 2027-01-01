@@ -7,7 +7,12 @@ import type {
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as DateTime from "effect/DateTime";
 
-import { deriveThreadSubagentsOverview, resolveSubagentStopTarget } from "./threadSubagents.ts";
+import { deriveThreadRelationshipGraph } from "./threadRelationships.ts";
+import {
+  deriveThreadSubagentsOverview,
+  resolveSubagentStopTarget,
+  withUnconfirmedEndings,
+} from "./threadSubagents.ts";
 
 const at = (iso: string) => DateTime.makeUnsafe(iso);
 
@@ -211,6 +216,41 @@ describe("deriveThreadSubagentsOverview", () => {
     expect(settled.totalCount).toBe(2);
     // A family read still pending or failed cannot prove the child is gone.
     expect(derive(false).totalCount).toBe(3);
+  });
+
+  it("shows a finished child as idle until the lookup of its thread answers", () => {
+    const ids = ["done", "broken", "live"].map((id) => ThreadId.make(id));
+    const subagents = (["completed", "failed", "running"] as const).map((status, index) =>
+      subagent({ id: ids[index]!, childThreadId: ids[index]!, status, result: "Recorded" }),
+    );
+    const statuses = (unanswered: ReadonlySet<ThreadId>) => {
+      const overview = deriveThreadSubagentsOverview({
+        currentThreadId: parentId,
+        projection: { runs: [run("run-1", "running")], subagents },
+        shells: [],
+        unansweredChildIds: unanswered,
+      });
+      return Object.fromEntries(overview.rows.map((row) => [row.childThreadId, row.status]));
+    };
+
+    expect(statuses(new Set(ids))).toEqual({ done: "idle", broken: "idle", live: "running" });
+    expect(statuses(new Set([ids[1]!]))).toMatchObject({ done: "completed", broken: "idle" });
+    expect(statuses(new Set())).toMatchObject({ done: "completed", broken: "failed" });
+
+    // Thread details build their rows from the same records.
+    const { edges } = deriveThreadRelationshipGraph({
+      threads: [],
+      projection: withUnconfirmedEndings(
+        {
+          thread: { id: parentId, lineage: { parentThreadId: null } } as never,
+          subagents,
+          contextTransfers: [],
+        },
+        new Set(ids),
+        [],
+      ),
+    });
+    expect(edges.map(({ status }) => status)).toEqual(["idle", "idle", "running"]);
   });
 
   it("keeps an active grandchild under its settled parent", () => {

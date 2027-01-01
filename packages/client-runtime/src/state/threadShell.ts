@@ -39,6 +39,7 @@ import {
   parseProjectRefCollectionKey,
   parseThreadKey,
   projectRefCollectionKey,
+  setElementsEqual,
   threadKey,
   threadRefsEqual,
 } from "./entities.ts";
@@ -1527,7 +1528,12 @@ export function createEnvironmentThreadShellAtoms(input: {
         }
       }
       return excluded.size > 0 ? excluded : null;
-    }).pipe(Atom.setIdleTTL(0));
+    }).pipe(
+      Atom.withEquality<ReadonlySet<ThreadId> | null>(
+        (a, b) => a === b || (a !== null && b !== null && setElementsEqual(a, b)),
+      ),
+      Atom.setIdleTTL(0),
+    );
   });
 
   return {

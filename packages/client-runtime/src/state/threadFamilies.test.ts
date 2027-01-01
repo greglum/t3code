@@ -423,6 +423,27 @@ describe("createThreadFamilyAtoms", () => {
       expect(asked.at(-1)?.threadIds).toEqual(["gone"]);
       expect(registry.get(gone)).toBeNull();
       expect(registry.get(older)).toMatchObject({ next: before, status: "failed" });
+      expect([...registry.get(older).unanswered]).toEqual(["gone"]);
+
+      // The shell updates with every streamed event, and the parent's records with every step of
+      // a running subagent. Neither changes what the family has, so nobody is notified.
+      let notified = 0;
+      const notify = () => void (notified += 1);
+      const unsubscribe = [
+        registry.subscribe(childReads, notify),
+        registry.subscribe(older, notify),
+        registry.subscribe(gone, notify),
+      ];
+      const cursorOnly = Option.some({ ...shellSnapshot, snapshotSequence: 7 });
+      registry.set(shellState, AsyncResult.success({ ...shellAt(3), snapshot: cursorOnly }));
+      expect(notified).toBe(0);
+      unsubscribe[0]!();
+      const merged = registry.get(families.snapshotAtom(TARGET.environmentId));
+      setChildren("idle-child", "resumed", "gone");
+      expect(notified).toBe(0);
+      expect(registry.get(families.snapshotAtom(TARGET.environmentId))).toBe(merged);
+      for (const stop of unsubscribe) stop();
+
       setChildren("idle-child", "resumed", "gone", "deleted");
       yield* Queue.offer(replies, Effect.succeed({ snapshotSequence: 6, threads: [] }));
       yield* lookupAnswers;
@@ -498,7 +519,27 @@ describe("createThreadFamilyAtoms", () => {
       unwatch();
       expect(registry.get(older)).toMatchObject({ next: later, status: "ready" });
 
+      // A page that has the child answers for its failed lookup, which is not asked for again.
+      setChildren("oldest");
+      yield* Queue.offer(replies, failed);
+      yield* lookupAnswers;
+      yield* olderSettles;
+      expect(registry.get(older)).toMatchObject({ next: later, status: "failed" });
+      loadOlder();
+      const last = { ...later, threadId: ThreadId.make("oldest") };
+      const thirdPage = { snapshotSequence: 6, threads: [row("oldest")], olderSubagents: last };
+      yield* Queue.offerAll(replies, [failed, Effect.succeed(thirdPage)]);
+      yield* olderSettles;
+      expect(registry.get(older)).toMatchObject({ next: last, status: "ready" });
+      expect(unanswered()).toEqual([]);
+      const beforeNext = asked.length;
+      loadOlder();
+      yield* Queue.offer(replies, Effect.succeed({ snapshotSequence: 6, threads: [] }));
+      yield* olderSettles;
+      expect(asked.slice(beforeNext).map((input) => input.before)).toEqual([last]);
+
       // A cursor that does not move ends the paging instead of reading one page forever.
+      setChildren();
       registry.set(shellState, AsyncResult.success(shellAt(6)));
       yield* Queue.offer(replies, Effect.succeed(firstPage));
       yield* Queue.offer(replies, Effect.succeed(firstPage));
