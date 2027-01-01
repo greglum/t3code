@@ -100,10 +100,6 @@ import { windowsMountFor } from "../workspace/windowsDriveMount.ts";
 import { workspaceKey } from "../workspace/workspaceLease.ts";
 
 const CHECKPOINT_REFS_PREFIX_SLASH = `${CHECKPOINT_REFS_PREFIX}/`;
-// About 23,000 checkpoints. Each snapshot holds the whole file in memory.
-const PICKER_PACKED_REFS_MAX_BYTES = 3 * 1_048_576;
-// Lines outside the checkpoints are split on the event loop, twice per snapshot.
-const PICKER_VISIBLE_PACKED_REFS_MAX_CHARS = 1_048_576;
 
 function filterPrivateCheckpointRefs(stdout: string): string {
   if (!stdout.includes(CHECKPOINT_REFS_PREFIX_SLASH)) {
@@ -3737,21 +3733,11 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       // Packed refs can have no corresponding loose directory.
       const packed = yield* readBoundedMetadataFile(
         path.join(common, "packed-refs"),
-        PICKER_PACKED_REFS_MAX_BYTES,
+        1_048_576,
       ).pipe(Effect.catchReason("PlatformError", "NotFound", () => Effect.succeed("")));
       if (packed === null) return null;
-      // Git sorts this file, so checkpoints form one block. Cut it out before splitting: thousands
-      // of lines on every refresh hold up the event loop.
-      const first = packed.indexOf(` ${CHECKPOINT_REFS_PREFIX_SLASH}`);
-      const last = packed.lastIndexOf(` ${CHECKPOINT_REFS_PREFIX_SLASH}`);
-      const visible =
-        first !== -1 && /^# pack-refs with:.* sorted /.test(packed)
-          ? packed.slice(0, packed.lastIndexOf("\n", first) + 1) +
-            packed.slice(packed.indexOf("\n", last) + 1)
-          : packed;
-      if (visible.length > PICKER_VISIBLE_PACKED_REFS_MAX_CHARS) return null;
       let known = CHECKPOINT_REFS_PREFIX_SLASH;
-      for (const line of visible.split("\n")) {
+      for (const line of packed.split("\n")) {
         if (!line || line.startsWith("#") || line.startsWith("^")) continue;
         const ref = line.slice(line.indexOf(" ") + 1);
         if (ref.startsWith(known) || ref.startsWith(CHECKPOINT_REFS_PREFIX_SLASH)) continue;
