@@ -1,5 +1,6 @@
 import { describe, expect, it } from "@effect/vitest";
 import {
+  type AssetCreateUrlInput,
   type AssetCreateUrlResult,
   type AssetResource,
   AssetWorkspaceAssetNotFoundError,
@@ -37,6 +38,7 @@ import {
   isAssetUrlRefused,
   retainShownAssetUrl,
 } from "./assets.ts";
+import { executeAtomQuery } from "./runtime.ts";
 
 it.effect(
   "shares a host icon across app links and skips sites, network paths and other platforms",
@@ -95,6 +97,7 @@ it.effect(
                 _tag: "native-app-icon",
                 app: { _tag: "app-path", path: "/build/Game XL.app" },
               },
+              reuseUrl: true,
             },
           ]);
         }),
@@ -194,6 +197,7 @@ const makeAssetUrlHarness = Effect.fn("TestAssetUrl.makeHarness")(function* (
   const started = yield* Queue.unbounded<EnvironmentId>();
   const inFlight = new Map<EnvironmentId, number>();
   const maxInFlight = new Map<EnvironmentId, number>();
+  const reuse: Array<boolean> = [];
   const releases = new Map<EnvironmentId, Queue.Queue<void>>();
   const supervisors = new Map<
     EnvironmentId,
@@ -206,8 +210,9 @@ const makeAssetUrlHarness = Effect.fn("TestAssetUrl.makeHarness")(function* (
   const makeSession = (environmentId: EnvironmentId) =>
     ({
       client: {
-        [WS_METHODS.assetsCreateUrl]: () =>
+        [WS_METHODS.assetsCreateUrl]: (input: AssetCreateUrlInput) =>
           Effect.gen(function* () {
+            reuse.push(input.reuseUrl === true);
             const now = (inFlight.get(environmentId) ?? 0) + 1;
             inFlight.set(environmentId, now);
             maxInFlight.set(environmentId, Math.max(maxInFlight.get(environmentId) ?? 0, now));
@@ -284,11 +289,21 @@ const makeAssetUrlHarness = Effect.fn("TestAssetUrl.makeHarness")(function* (
   );
   return {
     started,
+    reuse,
     inFlight: (environmentId: EnvironmentId) => inFlight.get(environmentId) ?? 0,
     maxInFlight: (environmentId: EnvironmentId) => maxInFlight.get(environmentId) ?? 0,
     release: (environmentId: EnvironmentId) => Queue.offer(releases.get(environmentId)!, undefined),
     replaceSession: (environmentId: EnvironmentId) =>
       SubscriptionRef.set(sessions.get(environmentId)!, Option.some(makeSession(environmentId))),
+    registry,
+    image: (environmentId: EnvironmentId) => {
+      const atom = atoms.createUrl({
+        environmentId,
+        input: { resource: { _tag: "attachment", attachmentId: "image" } },
+      });
+      registry.mount(atom);
+      return atom;
+    },
     mountImages: (environmentId: EnvironmentId, count: number) => {
       for (let index = 0; index < count; index += 1) {
         registry.mount(
@@ -342,6 +357,29 @@ describe("asset URL requests", () => {
     }),
   );
 });
+
+it.effect(
+  "asks for a new URL after a reconnect or a retry, so an image that failed loads again",
+  () =>
+    Effect.gen(function* () {
+      const environmentId = EnvironmentId.make("asset-reconnect");
+      const harness = yield* makeAssetUrlHarness([environmentId]);
+      const image = harness.image(environmentId);
+      yield* harness.release(environmentId);
+      yield* AtomRegistry.getResult(harness.registry, image, { suspendOnWaiting: true });
+
+      yield* harness.replaceSession(environmentId);
+      yield* Queue.take(harness.started);
+      yield* Queue.take(harness.started);
+      yield* harness.release(environmentId);
+      yield* AtomRegistry.getResult(harness.registry, image, { suspendOnWaiting: true });
+
+      // What a client's retry runs when an image fails to load.
+      yield* harness.release(environmentId);
+      yield* Effect.promise(() => executeAtomQuery(harness.registry, image, { refresh: true }));
+      expect(harness.reuse).toEqual([true, false, false]);
+    }),
+);
 
 describe("desktop-local media fallback", () => {
   const remote = EnvironmentId.make("media-remote");
