@@ -325,6 +325,46 @@ describe("createThreadFamilyAtoms", () => {
       yield* settle;
       expect(threadFamilyRead(registry.get(family))).toBe("settled");
       expect(mergedIds()).toEqual(["parent", "idle-child"]);
+
+      // A large family comes in pages. A failed page keeps the rows before it and can be retried.
+      const older = families.olderSubagentsAtom(TARGET.environmentId, parent.id);
+      const loadOlder = () =>
+        families.loadOlderSubagents(registry, TARGET.environmentId, parent.id);
+      const olderSettles = AtomRegistry.toStream(registry, older).pipe(
+        Stream.filter(({ status }) => status !== "pending"),
+        Stream.runHead,
+      );
+      registry.set(shellState, AsyncResult.success(shellAt(3)));
+      yield* Queue.offer(
+        replies,
+        Effect.succeed({
+          snapshotSequence: 6,
+          threads: [child],
+          olderSubagents: {
+            count: 1,
+            before: { updatedAt: "2026-10-01T00:00:00.000Z", threadId: child.id },
+          },
+        }),
+      );
+      yield* settle;
+      expect(registry.get(older)).toEqual({ count: 1, status: "ready" });
+      loadOlder();
+      expect(registry.get(older)).toEqual({ count: 1, status: "pending" });
+      yield* Queue.offer(
+        replies,
+        Effect.fail(new OrchestrationV2GetShellSnapshotError({ message: "read failed" })),
+      );
+      yield* olderSettles;
+      expect(registry.get(older)).toEqual({ count: 1, status: "failed" });
+      expect(mergedIds()).toEqual(["parent", "idle-child"]);
+      loadOlder();
+      yield* Queue.offer(
+        replies,
+        Effect.succeed({ snapshotSequence: 6, threads: [row("older-child")] }),
+      );
+      yield* olderSettles;
+      expect(registry.get(older)).toEqual({ count: 0, status: "ready" });
+      expect(mergedIds()).toEqual(["parent", "idle-child", "older-child"]);
     }),
   );
 });

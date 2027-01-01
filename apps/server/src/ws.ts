@@ -75,6 +75,7 @@ import {
   ORCHESTRATION_V2_WS_METHODS,
   OrchestrationV2DispatchCommandError,
   OrchestrationV2GetShellSnapshotError,
+  type OrchestrationV2GetThreadFamilyInput,
   OrchestrationV2GetThreadProjectionError,
   OrchestrationV2ThreadLaunchError,
 } from "@t3tools/contracts/orchestrationV2";
@@ -3081,27 +3082,46 @@ export const layerOrchestrationReadWsRpc = OrchestrationReadWsRpcGroup.toLayer(
     const commandOutputHub = yield* CommandOutputHub.CommandOutputHub;
     // Rows the shell can omit, read with the same snapshot sequence the shell uses.
     const readOmittableShellRows = Effect.fn("ws.orchestrationV2.readOmittableShellRows")(
-      function* (
-        options: { readonly location: "active"; readonly familyOf: ThreadId },
-        message: string,
-      ) {
+      function* (input: OrchestrationV2GetThreadFamilyInput, message: string) {
+        const { threadId, subagentLimit, before, threadIds } = input;
         const { threads, snapshotSequence } = yield* loadShellSnapshotParts({
           sql,
-          readThreads: threadManagement.readShellSnapshot(options),
+          readThreads: Effect.gen(function* () {
+            const page =
+              threadIds !== undefined
+                ? { threadIds }
+                : subagentLimit === undefined
+                  ? null
+                  : yield* threadManagement.listThreadFamilyPage({
+                      threadId,
+                      limit: subagentLimit,
+                      ...(before === undefined ? {} : { before }),
+                    });
+            const decode = yield* threadManagement.readShellSnapshot({
+              location: "active",
+              ...(page === null ? { familyOf: threadId } : { threadIds: page.threadIds }),
+            });
+            const olderSubagents =
+              page !== null && "olderSubagents" in page ? page.olderSubagents : undefined;
+            return decode.pipe(Effect.map((snapshot) => ({ ...snapshot, olderSubagents })));
+          }),
           listProjects: Effect.succeed([]),
           latestSequence: applicationEvents.latestApplicationSequence,
         }).pipe(
           Effect.mapError((cause) => new OrchestrationV2GetShellSnapshotError({ message, cause })),
         );
-        return { snapshotSequence, threads: [...threads.threads, ...threads.archivedThreads] };
+        return {
+          snapshotSequence,
+          threads: [...threads.threads, ...threads.archivedThreads],
+          ...(threads.olderSubagents === undefined
+            ? {}
+            : { olderSubagents: threads.olderSubagents }),
+        };
       },
     );
     return OrchestrationReadWsRpcGroup.of({
       [ORCHESTRATION_V2_WS_METHODS.getThreadFamily]: (input) =>
-        readOmittableShellRows(
-          { location: "active", familyOf: input.threadId },
-          "Failed to load the thread family",
-        ).pipe(
+        readOmittableShellRows(input, "Failed to load the thread family").pipe(
           Effect.map((family) => ({
             ...family,
             ...(input.compactShell === true ? { compactShell: true as const } : {}),

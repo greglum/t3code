@@ -312,6 +312,20 @@ export interface ThreadSubagentsOverview {
   readonly settledCount: number;
 }
 
+/**
+ * The thread's subagents the overview does not list. `olderCount` counts threads no family page has
+ * read, so a row known only from the thread's own record is one of them.
+ */
+export function unlistedSubagentCount(
+  overview: Pick<ThreadSubagentsOverview, "rows">,
+  olderCount: number,
+): number {
+  const recordOnly = overview.rows.filter(
+    (row) => row.childThreadId !== null && row.childShell === null,
+  ).length;
+  return Math.max(0, olderCount - recordOnly);
+}
+
 interface OverviewTreeNode {
   readonly row: ThreadSubagentOverviewRow;
   readonly children: ReadonlyArray<OverviewTreeNode>;

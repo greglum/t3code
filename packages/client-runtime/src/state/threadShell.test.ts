@@ -8,6 +8,7 @@ import {
 import type {
   OrchestrationV2ShellSnapshot,
   OrchestrationV2ThreadFamily,
+  OrchestrationV2ThreadProjection,
   OrchestrationV2ThreadShell,
 } from "@t3tools/contracts/orchestrationV2";
 import * as DateTime from "effect/DateTime";
@@ -55,6 +56,13 @@ function makeHarness(environmentIds: ReadonlyArray<EnvironmentId> = [environment
   );
   const threadFamilyAtom = (familyEnvironmentId: EnvironmentId, threadId: ThreadId) =>
     familyAtom(JSON.stringify([familyEnvironmentId, threadId]));
+  const threadRowsAtom = Atom.make<AsyncResult.AsyncResult<OrchestrationV2ThreadFamily, unknown>>(
+    AsyncResult.initial(),
+  );
+  const rowLookups: Array<ReadonlyArray<ThreadId>> = [];
+  const subagentsSourceAtom = Atom.make<Pick<OrchestrationV2ThreadProjection, "subagents"> | null>(
+    null,
+  );
   const threadGroupsEnabledAtom = Atom.family((_environmentId: EnvironmentId) => Atom.make(true));
   const hiddenThreadTagsAtom = Atom.family((_environmentId: EnvironmentId) =>
     Atom.make<ReadonlyArray<string> | null>(null),
@@ -87,6 +95,9 @@ function makeHarness(environmentIds: ReadonlyArray<EnvironmentId> = [environment
     connectionPhaseAtom,
     shellStateAtom,
     threadFamilyAtom,
+    threadRowsAtom,
+    rowLookups,
+    subagentsSourceAtom,
     threadGroupsEnabledAtom,
     hiddenThreadTagsAtom,
     hiddenThreadTagsUnreadAtom,
@@ -96,6 +107,11 @@ function makeHarness(environmentIds: ReadonlyArray<EnvironmentId> = [environment
       connectionPhaseAtom,
       shellStateAtom,
       threadFamilyAtom,
+      threadRowsAtom: (_environmentId, _threadId, threadIds) => {
+        rowLookups.push(threadIds);
+        return threadRowsAtom;
+      },
+      subagentsSourceAtom: () => subagentsSourceAtom,
       hiddenThreadTagsAtom,
       hiddenThreadTagsUnreadAtom,
       threadGroupsEnabledAtom,
@@ -104,6 +120,49 @@ function makeHarness(environmentIds: ReadonlyArray<EnvironmentId> = [environment
 }
 
 describe("v2 thread shell lists", () => {
+  it("drops only the finished agents a partial family's own lookup proves gone", () => {
+    const harness = makeHarness();
+    const { registry, threads, threadFamilyAtom, threadRowsAtom, subagentsSourceAtom } = harness;
+    const ref = { environmentId, threadId: v2ThreadShell.id };
+    const older = { ...v2ThreadShell, id: ThreadId.make("older") };
+    const setFinished = (...ids: ReadonlyArray<string>) =>
+      registry.set(subagentsSourceAtom, {
+        subagents: ids.map((id) => ({ childThreadId: id, status: "completed" })),
+      } as unknown as Pick<OrchestrationV2ThreadProjection, "subagents">);
+    setFinished("older", "deleted");
+    const excluded = threads.excludedSubagentIdsAtom(ref);
+    registry.mount(excluded);
+
+    registry.set(
+      threadFamilyAtom(environmentId, ref.threadId) as Atom.Writable<
+        AsyncResult.AsyncResult<OrchestrationV2ThreadFamily, unknown>
+      >,
+      AsyncResult.success({
+        snapshotSequence: 1,
+        threads: [v2ThreadShell],
+        olderSubagents: {
+          count: 1,
+          before: { updatedAt: "2026-10-01T00:00:00.000Z", threadId: ThreadId.make("newer") },
+        },
+      }),
+    );
+    expect(registry.get(excluded)).toBeNull();
+    registry.set(threadRowsAtom, AsyncResult.fail("offline"));
+    expect(registry.get(excluded)).toBeNull();
+    registry.set(threadRowsAtom, AsyncResult.success({ snapshotSequence: 1, threads: [older] }));
+    expect([...registry.get(excluded)!]).toEqual(["deleted"]);
+
+    // An older transcript page names more children: only those are asked for.
+    setFinished("oldest", "older", "deleted");
+    expect([...registry.get(excluded)!]).toEqual(["oldest", "deleted"]);
+    expect(harness.rowLookups.at(-1)).toEqual(["oldest"]);
+    registry.update(harness.shellStateAtom(environmentId), (state) => ({
+      ...state,
+      removedAt: new Map([[older.id, 2]]),
+    }));
+    expect([...registry.get(excluded)!]).toEqual(["oldest", "older", "deleted"]);
+  });
+
   it("reads a machine's threads as ungrouped while its Thread groups setting is off", () => {
     const { registry, threads, snapshotAtom, threadGroupsEnabledAtom } = makeHarness([
       environmentId,

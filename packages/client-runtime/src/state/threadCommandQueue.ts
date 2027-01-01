@@ -287,7 +287,7 @@ const make = Effect.gen(function* () {
     readFamily: ({ environmentId, threadId }) =>
       registry.run(
         environmentId,
-        request(ORCHESTRATION_V2_WS_METHODS.getThreadFamily, { threadId }),
+        request(ORCHESTRATION_V2_WS_METHODS.getThreadFamily, { threadId, threadIds: [threadId] }),
       ),
   });
 

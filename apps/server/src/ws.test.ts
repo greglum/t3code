@@ -4002,6 +4002,71 @@ it.effect(
     }).pipe(Effect.provide(Layer.fresh(ReplayTestLayer)), Effect.scoped),
 );
 
+it.effect("getThreadFamily pages a large family without losing a row or a row's ancestors", () =>
+  Effect.gen(function* () {
+    const projectId = ProjectId.make("project:family-pages");
+    const instanceId = ProviderInstanceId.make("codex-family-pages");
+    const rootId = ThreadId.make("thread:pages-root");
+    const seed = (name: string, parentThreadId: ThreadId, archived = false) => {
+      const id = ThreadId.make(`thread:pages-${name}`);
+      return seedOmittableShellThread({
+        id,
+        projectId,
+        instanceId,
+        parentThreadId,
+        rootThreadId: rootId,
+        archived,
+      }).pipe(Effect.as(id));
+    };
+    yield* seedOmittableShellThread({ id: rootId, projectId, instanceId });
+    // Every row ties on its update time, so pages continue by id. Ids fall as the chain deepens,
+    // so each page's rows need ancestors a later page also holds.
+    let deepest = rootId;
+    for (const depth of [0, 1, 2, 3, 4, 5]) deepest = yield* seed(`z${depth}`, deepest);
+    for (const index of [1, 2, 3, 4, 5]) yield* seed(`a${index}`, rootId);
+    const archivedId = yield* seed("archived", rootId, true);
+
+    const call = yield* makeOmittableShellWireCaller();
+    const read = (input: Record<string, unknown>) =>
+      call(ORCHESTRATION_V2_WS_METHODS.getThreadFamily, {
+        threadId: rootId,
+        compactShell: true,
+        compactIds: true,
+        ...input,
+      }).pipe(Effect.flatMap(decodeWireThreadFamily));
+    const whole = yield* read({});
+    assert.strictEqual(whole.threads.length, 12);
+    assert.isUndefined(whole.olderSubagents);
+    assert.deepEqual(yield* read({ subagentLimit: 100 }), whole);
+
+    const seen = new Set<ThreadId>();
+    let page = yield* read({ subagentLimit: 3 });
+    for (let pages = 1; ; pages += 1) {
+      assert.isAtMost(pages, 4);
+      const ids = new Set(page.threads.map((thread) => thread.id));
+      for (const thread of page.threads) {
+        seen.add(thread.id);
+        const parentId = thread.lineage.parentThreadId;
+        assert.isTrue(parentId === null || ids.has(parentId));
+      }
+      assert.strictEqual(page.olderSubagents?.count ?? 0, whole.threads.length - seen.size);
+      if (page.olderSubagents === undefined) break;
+      page = yield* read({ subagentLimit: 3, before: page.olderSubagents.before });
+    }
+    assert.deepEqual([...seen].toSorted(), whole.threads.map((thread) => thread.id).toSorted());
+
+    // A subagent's own read names it and its ancestors, however old it is.
+    const own = yield* read({ threadId: deepest, subagentLimit: 1 });
+    assert.strictEqual(own.threads.length, 7);
+    assert.isUndefined(own.olderSubagents);
+    const named = yield* read({ threadIds: [deepest, archivedId] });
+    assert.deepEqual(
+      named.threads.map((thread) => thread.id),
+      [deepest],
+    );
+  }).pipe(Effect.provide(Layer.fresh(ReplayTestLayer)), Effect.scoped),
+);
+
 const serverConfigEventJsonCodec = Schema.toCodecJson(ServerConfigStreamEvent);
 const encodeServerConfigEventJson = Schema.encodeSync(serverConfigEventJsonCodec);
 const decodeServerConfigEventJson = Schema.decodeUnknownSync(serverConfigEventJsonCodec);

@@ -34,6 +34,7 @@ import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import {
   canStopNativeSubagent,
   isProviderNativeSubagentThread,
+  THREAD_FAMILY_REQUEST_LIMIT,
   type OrchestrationV2DelegatedFrom,
   type OrchestrationV2RemoteTaskChild,
   type OrchestrationV2Subagent,
@@ -75,6 +76,7 @@ import {
   useHiddenThreadKeys,
   useAnyEnvironmentHiding,
   useExcludedSubagentIds,
+  useHasOlderSubagents,
   useThreadHasSubagents,
 } from "../../state/entities";
 import {
@@ -88,7 +90,8 @@ import {
   deriveProviderInstanceEntries,
   hasInstanceBadge,
 } from "../../providerInstances";
-import { threadEnvironment } from "../../state/threads";
+import { appAtomRegistry } from "../../rpc/atomRegistry";
+import { threadEnvironment, threadFamilies } from "../../state/threads";
 import { orchestrationEnvironment, threadTitlesRead } from "../../state/orchestration";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { useEnvironmentQuery } from "../../state/query";
@@ -192,6 +195,8 @@ const isFinishedAgentStatus = (status: string | null | undefined) =>
 function ThreadLineageGroup<Row extends LineageRow>(props: {
   readonly label: string | null;
   readonly rows: ReadonlyArray<Row>;
+  /** Reads rows past `rows`; the group's counts are then minimums. */
+  readonly onLoadMore?: (() => void) | undefined;
   readonly expanded: boolean;
   readonly onExpandedChange?: ((expanded: boolean) => void) | undefined;
   readonly children: (rows: ReadonlyArray<Row>) => ReactNode;
@@ -205,6 +210,7 @@ function ThreadLineageGroup<Row extends LineageRow>(props: {
     return status === "failed" || status === "error";
   }).length;
   if (props.rows.length === 0) return null;
+  const orMore = props.onLoadMore ? "+" : "";
   return (
     <div>
       {props.label ? (
@@ -223,13 +229,13 @@ function ThreadLineageGroup<Row extends LineageRow>(props: {
           {failedCount > 0 ? (
             <SectionHeaderStatus>
               <T>
-                <Var>{failedCount}</Var> failed
+                <Var>{`${failedCount}${orMore}`}</Var> failed
               </T>
             </SectionHeaderStatus>
           ) : null}
           {expanded ? null : (
             <span className="shrink-0 text-xs font-normal tabular-nums text-muted-foreground">
-              {props.rows.length}
+              {`${props.rows.length}${orMore}`}
             </span>
           )}
           <ChevronDownIcon
@@ -244,8 +250,11 @@ function ThreadLineageGroup<Row extends LineageRow>(props: {
       ) : null}
       {expanded ? (
         <ThreadLineageRowList
-          hiddenCount={hiddenCount}
-          onShowMore={() => setVisibleCount((count) => count + THREAD_LINEAGE_PAGE_COUNT)}
+          hiddenCount={props.onLoadMore ? Infinity : hiddenCount}
+          onShowMore={() => {
+            setVisibleCount((count) => count + THREAD_LINEAGE_PAGE_COUNT);
+            if (hiddenCount <= THREAD_LINEAGE_PAGE_COUNT) props.onLoadMore?.();
+          }}
         >
           {props.children(visibleRows)}
         </ThreadLineageRowList>
@@ -298,12 +307,12 @@ function LineageSubagentTooltip({
 }: Omit<ComponentProps<typeof SubagentTooltipContent>, "provider"> & {
   readonly childRef: ScopedThreadRef;
 }) {
-  // Idle children may be omitted from the shell. Read their family only while the card is open.
+  // Idle children may be omitted from the shell. Read the child only while the card is open.
   const family = useEnvironmentQuery(
     props.origin === "app_owned" && props.childThread === undefined
       ? orchestrationEnvironment.threadFamily({
           environmentId: childRef.environmentId,
-          input: { threadId: childRef.threadId },
+          input: { threadId: childRef.threadId, threadIds: [childRef.threadId] },
         })
       : null,
   );
@@ -563,6 +572,7 @@ export const ThreadRelationshipsPanel = memo(function ThreadRelationshipsPanel(p
   const relationshipShells = useThreadRelationshipShells(ref);
   const threadHasSubagents = useThreadHasSubagents(ref);
   const excludedChildIds = useExcludedSubagentIds(ref);
+  const hasOlderSubagents = useHasOlderSubagents(ref);
   const hiddenKeys = useHiddenThreadKeys();
   const hidingAnywhere = useAnyEnvironmentHiding();
   const allProjects = useProjects();
@@ -756,22 +766,25 @@ export const ThreadRelationshipsPanel = memo(function ThreadRelationshipsPanel(p
     if (edge.kind !== "subagent" || isParent) return "related";
     return isFinishedAgentStatus(edge.status) ? "previous" : "active";
   });
-  const hasOmittedAppOwnedChild = (rows: ReadonlyArray<ThreadRelationshipWalkRow>) =>
-    rows.some(({ threadId, edge }) => {
-      if (edge.kind !== "subagent" || isParentThreadRelationship(edge, props.threadId)) {
-        return false;
-      }
-      const subagent = subagentsByThreadId.get(threadId);
-      return subagent?.origin === "app_owned" && !liveShellIds.has(threadId);
-    });
-  // Idle children are omitted from the shell. Load the family once an omitted child row is visible
+  // Idle children are omitted from the shell. Read the omitted ones once their rows are visible
   // (typically when Previous agents is expanded).
+  // Rows past the limit show what the thread's own record says.
+  const omittedChildIds = [...active, ...(previousExpanded ? previous : [])]
+    .flatMap(({ threadId, edge }) =>
+      edge.kind === "subagent" &&
+      !isParentThreadRelationship(edge, props.threadId) &&
+      subagentsByThreadId.get(threadId)?.origin === "app_owned" &&
+      !liveShellIds.has(threadId)
+        ? [threadId]
+        : [],
+    )
+    .slice(0, THREAD_FAMILY_REQUEST_LIMIT)
+    .toSorted();
   const family = useEnvironmentQuery(
-    props.showLineage &&
-      (hasOmittedAppOwnedChild(active) || (previousExpanded && hasOmittedAppOwnedChild(previous)))
+    props.showLineage && omittedChildIds.length > 0
       ? orchestrationEnvironment.threadFamily({
           environmentId: props.environmentId,
-          input: { threadId: props.threadId },
+          input: { threadId: props.threadId, threadIds: omittedChildIds },
         })
       : null,
   );
@@ -804,6 +817,7 @@ export const ThreadRelationshipsPanel = memo(function ThreadRelationshipsPanel(p
     id: string;
     label: string | null;
     rows: ReadonlyArray<LineageRow>;
+    onLoadMore?: (() => void) | undefined;
     expanded: boolean;
   }> = [
     { id: "related", label: null, rows: related, expanded: true },
@@ -812,6 +826,10 @@ export const ThreadRelationshipsPanel = memo(function ThreadRelationshipsPanel(p
       id: "previous",
       label: gt`Previous agents`,
       rows: [...previous, ...remotePrevious],
+      onLoadMore: hasOlderSubagents
+        ? () =>
+            threadFamilies.loadOlderSubagents(appAtomRegistry, props.environmentId, props.threadId)
+        : undefined,
       expanded: previousExpanded,
     },
   ];

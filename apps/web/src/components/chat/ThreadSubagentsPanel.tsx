@@ -15,6 +15,7 @@ import {
   summarizeSubagentStatuses,
 } from "@t3tools/client-runtime/state/subagent-display";
 import {
+  isActiveSubagentStatus,
   isTerminalSubagentStatus,
   promptTitle,
   workflowMemberModelSelection,
@@ -22,6 +23,7 @@ import {
 } from "@t3tools/client-runtime/state/subagentRuntime";
 import {
   deriveThreadSubagentsOverview,
+  unlistedSubagentCount,
   type ThreadSubagentOverviewRow,
 } from "@t3tools/client-runtime/state/thread-subagents";
 import { subagentRequest, threadFamilyRead } from "@t3tools/client-runtime/state/threads";
@@ -865,6 +867,7 @@ export function ThreadSubagentsPanel({ threadRef }: { readonly threadRef: Scoped
   const familyReadState = threadFamilyRead(
     useAtomValue(threadFamilies.familyAtom(environmentId, threadId)),
   );
+  const older = useAtomValue(threadFamilies.olderSubagentsAtom(environmentId, threadId));
   const projection = useQuietThreadProjection(threadRef)?.projection ?? null;
   const currentShell = useQuietThreadShell(threadRef);
   const descendantShells = useDescendantSubagentShells(threadRef);
@@ -901,6 +904,16 @@ export function ThreadSubagentsPanel({ threadRef }: { readonly threadRef: Scoped
     excludedChildIds: useAtomValue(environmentThreadShells.excludedSubagentIdsAtom(threadRef)),
     resolve: m,
   });
+
+  const loadOlder = () =>
+    threadFamilies.loadOlderSubagents(appAtomRegistry, environmentId, threadId);
+  const unlistedCount = unlistedSubagentCount(overview, older.count);
+  const totalCount = overview.totalCount + unlistedCount;
+  // Unread subagents are finished, but how each one ended is unknown.
+  const statusSummary = summarizeSubagentStatuses(
+    unlistedCount === 0 ? overview.statuses : overview.statuses.filter(isActiveSubagentStatus),
+    m,
+  );
 
   // A workflow starts expanded when it is active as its row first appears, and stays as it is
   // from then on, whether or not its row has been scrolled into view yet.
@@ -1053,7 +1066,27 @@ export function ThreadSubagentsPanel({ threadRef }: { readonly threadRef: Scoped
                 renderItem={({ item: row }) => <SubagentRowItem row={row} />}
                 estimatedItemSize={48}
                 drawDistance={480}
+                onEndReached={loadOlder}
               />
+              {/* The list loads the next page itself, unless a page failed or added no rows. */}
+              {older.count > 0 ? (
+                <Button
+                  size="xs"
+                  variant="ghost-muted"
+                  // Anchored to this button, the list would jump past the rows it just loaded.
+                  className="mt-1 self-center [overflow-anchor:none]"
+                  disabled={older.status === "pending"}
+                  onClick={loadOlder}
+                >
+                  {older.status === "pending" ? (
+                    <T>Loading…</T>
+                  ) : older.status === "failed" ? (
+                    <T>Retry</T>
+                  ) : (
+                    <T>Load more</T>
+                  )}
+                </Button>
+              ) : null}
               {familyReadState === "failed" ? (
                 <div className="mt-2 flex items-center justify-between gap-2 border-t border-border/60 px-2 pt-2 text-xs text-muted-foreground">
                   <span className="min-w-0 truncate">
@@ -1073,13 +1106,13 @@ export function ThreadSubagentsPanel({ threadRef }: { readonly threadRef: Scoped
 
           <footer className="flex items-center justify-between border-t border-border/60 px-2.5 py-1.5 text-2xs text-muted-foreground">
             <span className="min-w-0 truncate tabular-nums">
-              {summarizeSubagentStatuses(overview.statuses, m)}
-              {" · "}
+              {statusSummary}
+              {statusSummary === "" ? null : " · "}
               {gt`${plural(
-                { count: overview.totalCount },
+                { count: totalCount },
                 {
-                  one: part`${{ count: overview.totalCount }} subagent`,
-                  other: part`${{ count: overview.totalCount }} subagents`,
+                  one: part`${{ count: totalCount }} subagent`,
+                  other: part`${{ count: totalCount }} subagents`,
                 },
               )}`}
             </span>

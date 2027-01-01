@@ -53,6 +53,7 @@ import {
 } from "./SubagentRow";
 import { SUBAGENT_TONE_TEXT_CLASS, SubagentStatusDot } from "./SubagentStatusDot";
 import { resolveSubagentRowPresentation } from "./threadAgentsPresentation";
+import { LoadOlderSubagents, loadOlderSubagents } from "./LoadOlderSubagents";
 import { useVisibleElapsedClock } from "./use-visible-second-clock";
 import { useSubagentStop } from "./useSubagentStop";
 import { MetaSeparator, ThreadWorkflowGroup } from "./ThreadWorkflowGroup";
@@ -392,6 +393,10 @@ export function ThreadAgentsSheet(props: ThreadAgentsSheetProps) {
 
   const content = (
     <LegendList
+      ListFooterComponent={
+        <LoadOlderSubagents environmentId={target.environmentId} threadId={target.threadId} />
+      }
+      onEndReached={() => loadOlderSubagents(target)}
       renderScrollComponent={NativeScrollView}
       nestedScrollEnabled
       data={listItems}

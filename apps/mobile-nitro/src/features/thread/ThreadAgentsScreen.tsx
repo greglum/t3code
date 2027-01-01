@@ -30,6 +30,7 @@ import { useInspectorPane } from "../../navigation/splitView.ts";
 import type { DetailRoutes } from "../../routes.ts";
 import { environmentPresentations } from "../../state/environments.ts";
 import { peerLinkEnvironment } from "../../state/peerLinks.ts";
+import { appAtomRegistry } from "../../state/registry.ts";
 import { serverEnvironment } from "../../state/server.ts";
 import {
   environmentProjects,
@@ -47,6 +48,7 @@ import {
   type TreeRowProps,
   type TreeRowStop,
 } from "../../ui/TreeRow.tsx";
+import { ForgeListMoreRow } from "../forge/ForgeListRow.tsx";
 import { confirmDeleteThread } from "../home/threadListActions.ts";
 import {
   buildSubagentProviderLookup,
@@ -433,6 +435,11 @@ export function ThreadAgentsScreen(props?: { readonly inspector?: ThreadAgentsIn
   useMountThreadFamily(threadRef, "sheet");
   const excludedChildIds = useAtomValue(environmentThreadShells.excludedSubagentIdsAtom(threadRef));
 
+  const older = useAtomValue(
+    threadFamilies.olderSubagentsAtom(threadRef.environmentId, threadRef.threadId),
+  );
+  const loadOlder = () =>
+    threadFamilies.loadOlderSubagents(appAtomRegistry, threadRef.environmentId, threadRef.threadId);
   const subagentsSource = useAtomValue(environmentThreadDetails.subagentsSourceAtom(threadRef));
   const descendantShells = useAtomValue(environmentThreadShells.descendantSubagentsAtom(threadRef));
   const parentShell =
@@ -629,6 +636,15 @@ export function ThreadAgentsScreen(props?: { readonly inspector?: ThreadAgentsIn
               );
             });
           })
+        )}
+        {older.count === 0 ? null : (
+          <ForgeListMoreRow
+            key={`more:${older.count}`}
+            loading={older.status === "pending"}
+            error={older.status === "failed" ? m(msg("Could not load this list")) : null}
+            onLoadMore={loadOlder}
+            onRetry={loadOlder}
+          />
         )}
       </ScrollPage>
     </View>

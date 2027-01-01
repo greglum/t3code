@@ -553,13 +553,14 @@ export const loadSubscriberShellSnapshot = Effect.fn("ShellStream.loadSubscriber
  * reading it.
  */
 export const loadShellSnapshotParts = Effect.fn("ShellStream.loadShellSnapshotParts")(function* <
+  A extends OrchestrationV2ThreadShellSnapshot,
   E1,
   E2,
   E3,
   E4,
 >(input: {
   readonly sql: SqlClient.SqlClient;
-  readonly readThreads: Effect.Effect<Effect.Effect<OrchestrationV2ThreadShellSnapshot, E2>, E1>;
+  readonly readThreads: Effect.Effect<Effect.Effect<A, E2>, E1>;
   readonly listProjects: Effect.Effect<ReadonlyArray<OrchestrationProjectShell>, E3>;
   readonly latestSequence: Effect.Effect<number, E4>;
 }) {
