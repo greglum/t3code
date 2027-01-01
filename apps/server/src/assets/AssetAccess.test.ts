@@ -1,9 +1,12 @@
+import * as NodeZlib from "node:zlib";
+
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodeHttpPlatform from "@effect/platform-node/NodeHttpPlatform";
 import {
   AssetAccessError,
   AssetCreateUrlInput,
+  type AssetResource,
   AssetCreateUrlResult,
   AssetPreviewTypeValidationError,
   SOURCE_CONTROL_MEDIA_ASSET,
@@ -20,6 +23,7 @@ import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAda
 import { PROJECT_FAVICON_FALLBACK_MARKER } from "@t3tools/shared/projectFavicon";
 import { MCP_APP_MAX_HTML_BYTES } from "@t3tools/shared/mcpApp";
 import { describe, expect, it } from "@effect/vitest";
+import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -45,7 +49,7 @@ import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ProjectFaviconResolver from "../project/ProjectFaviconResolver.ts";
 import * as T3ProjectFileLoader from "../project/T3ProjectFileLoader.ts";
 import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
-import { assetFileResponse, layerAssetRoute } from "../http.ts";
+import { assetFileResponse, layerAssetRoute, layerHttpCompression } from "../http.ts";
 import { ASSET_ROUTE_PREFIX, issueAssetUrl, readMcpAppHtml, resolveAsset } from "./AssetAccess.ts";
 import * as NativeAppIconResolver from "./NativeAppIconResolver.ts";
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
@@ -2164,5 +2168,98 @@ it.layer(layerOrchestrator, { excludeTestServices: true })("AssetAccess", (it) =
           expect(yield* Effect.promise(() => updatedByMtime.text())).toBe("body{color:tan}");
         }),
       ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("compresses text attachments but not binary ones, ranges or workspace downloads", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const shared = yield* Layer.build(
+          Layer.mergeAll(layerTest, Layer.succeed(Orchestrator.OrchestratorV2, orchestrator)),
+        );
+        const { handler, dispose } = HttpRouter.toWebHandler(
+          Layer.merge(layerAssetRoute, layerHttpCompression).pipe(
+            Layer.provideMerge(Layer.succeedContext(shared)),
+          ),
+          { disableLogger: true },
+        );
+        yield* Effect.addFinalizer(() => Effect.promise(dispose));
+        const fetchAsset = Effect.fn(function* (
+          resource: AssetResource,
+          init: { readonly method?: string; readonly headers?: Record<string, string> } = {},
+        ) {
+          const issued = yield* issueAssetUrl({ resource }).pipe(Effect.provide(shared));
+          const response = yield* Effect.promise(() =>
+            handler(
+              new Request(`http://localhost${issued.relativeUrl}`, {
+                ...init,
+                headers: { "accept-encoding": "gzip", ...init.headers },
+              }),
+            ),
+          );
+          const body = Buffer.from(yield* Effect.promise(() => response.arrayBuffer()));
+          return { status: response.status, headers: response.headers, body };
+        });
+
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const { attachmentsDir } = Context.get(shared, ServerConfig.ServerConfig);
+        yield* fs.makeDirectory(attachmentsDir, { recursive: true });
+        const text = "2026-12-31 INFO processed event batch\n".repeat(4_000);
+        const size = String(text.length);
+        const attachment = Effect.fn(function* (extension: string, mimeType: string) {
+          const attachmentId = `thread-1-00000000-0000-4000-8000-000000000003-${extension}`;
+          yield* fs.writeFileString(
+            path.join(attachmentsDir, `${attachmentId}.${extension}`),
+            text,
+          );
+          const fileName = `server.${extension}`;
+          return { _tag: "attachment", attachmentId, fileName, mimeType } as const;
+        });
+
+        // Browsers leave a .log untyped. A typed one also matches the global rule.
+        for (const mimeType of ["application/octet-stream", "text/plain"]) {
+          const log = yield* attachment("log", mimeType);
+          const full = yield* fetchAsset(log);
+          expect(full.status).toBe(200);
+          expect(full.headers.get("content-type")).toBe(mimeType);
+          expect(full.headers.get("content-encoding")).toBe("gzip");
+          expect(full.headers.get("content-length")).toBeNull();
+          expect(full.headers.get("vary")).toBe("Accept-Encoding");
+          expect(full.headers.get("content-disposition")).toContain("server.log");
+          expect(NodeZlib.gunzipSync(full.body).toString()).toBe(text);
+
+          const head = yield* fetchAsset(log, { method: "HEAD" });
+          expect(head.headers.get("content-encoding")).toBe("gzip");
+          expect(head.headers.get("content-length")).toBeNull();
+
+          const range = yield* fetchAsset(log, { headers: { range: "bytes=10-29" } });
+          expect(range.status).toBe(206);
+          expect(range.headers.get("content-encoding")).toBeNull();
+          expect(range.headers.get("content-range")).toBe(`bytes 10-29/${size}`);
+          expect(range.body.toString()).toBe(text.slice(10, 30));
+        }
+
+        const directory = yield* fs.makeTempDirectoryScoped({ prefix: "t3-asset-text-" });
+        const workspaceLog = path.join(yield* fs.realPath(directory), "server.log");
+        yield* fs.writeFileString(workspaceLog, text);
+        // The mobile apps refuse a full workspace read that does not state its length.
+        for (const resource of [
+          yield* attachment("7z", "application/octet-stream"),
+          {
+            _tag: "media-file",
+            threadId: ThreadId.make("thread-1"),
+            path: workspaceLog,
+            disposition: "attachment",
+          } as const,
+        ]) {
+          const plain = yield* fetchAsset(resource);
+          expect(plain.status).toBe(200);
+          expect(plain.headers.get("content-encoding")).toBeNull();
+          expect(plain.headers.get("content-length")).toBe(size);
+          expect(plain.body.toString()).toBe(text);
+        }
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
   );
 });
