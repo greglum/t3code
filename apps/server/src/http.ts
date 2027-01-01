@@ -605,10 +605,20 @@ const withImmutableAssetCache = (
   },
 });
 
-const compressionMiddleware = HttpMiddleware.compression({
+const COMPRESSION_OPTIONS = {
   algorithms: ["zstd", "br", "gzip", "deflate"],
   levels: { zstd: 5, br: 5, gzip: 6 },
   minSize: 512,
+} satisfies Parameters<typeof HttpMiddleware.compression>[0];
+
+const compressionMiddleware = HttpMiddleware.compression(COMPRESSION_OPTIONS);
+
+// Browsers give most of these no type or an application/* one, which the default rule skips.
+const TEXT_ATTACHMENT_PATTERN =
+  /\.(?:log|jsonl|ndjson|csv|tsv|sql|ya?ml|toml|har|ipynb|diff|patch)$/i;
+const compressTextAttachment = HttpMiddleware.compression({
+  ...COMPRESSION_OPTIONS,
+  compressible: (contentType) => /^application\//i.test(contentType),
 });
 
 export const layerHttpCompression = HttpRouter.middleware(
@@ -914,7 +924,7 @@ export const layerAssetRoute = HttpRouter.add(
         ),
       );
     }
-    return yield* assetFileResponse(
+    const response = assetFileResponse(
       {
         ...asset,
         htmlRenderScript:
@@ -937,6 +947,15 @@ export const layerAssetRoute = HttpRouter.add(
       },
     ).pipe(
       Effect.orElseSucceed(() => HttpServerResponse.text("Internal Server Error", { status: 500 })),
+    );
+    // Workspace downloads carry an open `file` and keep their Content-Length: the mobile apps
+    // refuse a full read without one.
+    const isTextAttachment =
+      "download" in asset && !("file" in asset) && TEXT_ATTACHMENT_PATTERN.test(asset.path);
+    if (!isTextAttachment) return yield* response;
+    // The middleware skips 206 replies, which must vary like the full reply.
+    return yield* compressTextAttachment(
+      Effect.map(response, HttpServerResponse.setHeader("vary", "Accept-Encoding")),
     );
   }),
   SIGNED_URL_ROUTE_OPTIONS,
