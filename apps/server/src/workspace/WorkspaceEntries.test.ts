@@ -166,29 +166,34 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceEntries", (it) => {
         }
 
         const checks: Array<ReadonlyArray<string>> = [];
-        const listed = yield* Effect.gen(function* () {
-          const workspaceEntries = yield* WorkspaceEntries.WorkspaceEntries;
-          return yield* workspaceEntries.list({ cwd, directoryPath: "src" });
-        }).pipe(
-          Effect.provide(
-            Layer.effect(WorkspaceEntries.WorkspaceEntries, WorkspaceEntries.make).pipe(
-              Layer.provide(Layer.fresh(WorkspaceSearchIndex.WorkspaceSearchIndexMap.layer)),
-              Layer.provide(
-                Layer.succeed(
-                  VcsProcess.VcsProcess,
-                  VcsProcess.VcsProcess.of({
-                    run: (input) => {
-                      if (input.args.includes("check-ignore")) {
-                        checks.push((input.stdin ?? "").split("\0").filter(Boolean));
-                      }
-                      return run(input);
-                    },
-                  }),
+        const list = (directoryPath: string) =>
+          Effect.gen(function* () {
+            const workspaceEntries = yield* WorkspaceEntries.WorkspaceEntries;
+            return yield* workspaceEntries.list({ cwd, directoryPath });
+          }).pipe(
+            Effect.provide(
+              Layer.effect(WorkspaceEntries.WorkspaceEntries, WorkspaceEntries.make).pipe(
+                Layer.provide(Layer.fresh(WorkspaceSearchIndex.WorkspaceSearchIndexMap.layer)),
+                Layer.provide(
+                  Layer.succeed(
+                    VcsProcess.VcsProcess,
+                    VcsProcess.VcsProcess.of({
+                      run: (input) => {
+                        if (
+                          input.args.includes("check-ignore") &&
+                          !input.args.includes("--no-index")
+                        ) {
+                          checks.push((input.stdin ?? "").split("\0").filter(Boolean));
+                        }
+                        return run(input);
+                      },
+                    }),
+                  ),
                 ),
               ),
             ),
-          ),
-        );
+          );
+        const listed = yield* list("src");
 
         // Two halves, without the tracked children. A folder tracked only deeper is still checked.
         expect(checks).toHaveLength(2);
@@ -199,6 +204,31 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceEntries", (it) => {
         expect(
           listed.entries.flatMap((entry) => (entry.ignored ? [entry.path] : [])).toSorted(),
         ).toEqual([...logs, "src/out"].toSorted());
+
+        // A folder this wide asks the index only about paths an ignore rule matches.
+        yield* writeTextFile(cwd, "wide/.gitignore", "*.log\n");
+        yield* writeTextFile(cwd, "wide/forced.log");
+        yield* git(cwd, ["add", "--force", "wide"]);
+        yield* writeTextFile(cwd, "wide/debug.log");
+        yield* Effect.forEach(
+          Array.from({ length: 512 }, (_, index) => `wide/new-${index}.ts`),
+          (file) => writeTextFile(cwd, file),
+          { concurrency: 16, discard: true },
+        );
+        const ignoredInWide = list("wide").pipe(
+          Effect.map(({ entries }) =>
+            entries.flatMap((entry) => (entry.ignored ? [entry.path] : [])),
+          ),
+        );
+        checks.length = 0;
+        expect(yield* ignoredInWide).toEqual(["wide/debug.log"]);
+        expect(checks.map((paths) => paths.toSorted())).toEqual([
+          ["./wide/debug.log", "./wide/forced.log"],
+        ]);
+        // Without the index, Git would miss rules that sparse checkout left out.
+        yield* git(cwd, ["update-index", "--skip-worktree", "wide/.gitignore"]);
+        yield* fileSystem.remove(path.join(cwd, "wide/.gitignore"));
+        expect(yield* ignoredInWide).toEqual(["wide/debug.log"]);
       }),
     );
 
