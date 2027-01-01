@@ -584,7 +584,7 @@ export const ThreadRelationshipsPanel = memo(function ThreadRelationshipsPanel(p
     threadFamilies.olderSubagentsAtom(props.environmentId, props.threadId),
   );
   const projection =
-    outline && withUnconfirmedEndings(outline, older.unanswered, relationshipShells);
+    outline && withUnconfirmedEndings(outline, older.failedLookups, relationshipShells);
   const hiddenKeys = useHiddenThreadKeys();
   const hidingAnywhere = useAnyEnvironmentHiding();
   const allProjects = useProjects();

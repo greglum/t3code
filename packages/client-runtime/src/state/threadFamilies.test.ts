@@ -399,12 +399,14 @@ describe("createThreadFamilyAtoms", () => {
       // transcript pages name more children, and only those are asked for.
       const childReads = families.childReadsAtom(TARGET.environmentId, parent.id);
       const unanswered = () => [...registry.get(childReads).unanswered];
+      const failedLookups = () => [...registry.get(older).failedLookups];
       const lookupAnswers = AtomRegistry.toStream(registry, childReads).pipe(
         Stream.filter(({ unanswered, failed }) => unanswered.size === failed.flat().length),
         Stream.runHead,
       );
       setChildren("idle-child", "resumed");
       expect(unanswered()).toEqual(["resumed"]);
+      expect(failedLookups()).toEqual([]);
       yield* Queue.offer(
         replies,
         Effect.succeed({ snapshotSequence: 6, threads: [row("resumed")] }),
@@ -423,7 +425,7 @@ describe("createThreadFamilyAtoms", () => {
       expect(asked.at(-1)?.threadIds).toEqual(["gone"]);
       expect(registry.get(gone)).toBeNull();
       expect(registry.get(older)).toMatchObject({ next: before, status: "failed" });
-      expect([...registry.get(older).unanswered]).toEqual(["gone"]);
+      expect(failedLookups()).toEqual(["gone"]);
 
       // The shell updates with every streamed event, and the parent's records with every step of
       // a running subagent. Neither changes what the family has, so nobody is notified.
@@ -453,7 +455,8 @@ describe("createThreadFamilyAtoms", () => {
       // Retry asks for the failed lookup again, next to the page it loads.
       loadOlder();
       expect(registry.get(older).status).toBe("pending");
-      expect(unanswered()).toEqual(["gone"]);
+      expect(registry.get(childReads).failed).toEqual([]);
+      expect(failedLookups()).toEqual(["gone"]);
       yield* Queue.offerAll(replies, [failed, failed]);
       yield* olderSettles;
       expect(registry.get(older)).toMatchObject({ next: before, status: "failed" });
@@ -532,6 +535,7 @@ describe("createThreadFamilyAtoms", () => {
       yield* olderSettles;
       expect(registry.get(older)).toMatchObject({ next: last, status: "ready" });
       expect(unanswered()).toEqual([]);
+      expect(failedLookups()).toEqual([]);
       const beforeNext = asked.length;
       loadOlder();
       yield* Queue.offer(replies, Effect.succeed({ snapshotSequence: 6, threads: [] }));

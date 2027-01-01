@@ -481,10 +481,17 @@ export function ThreadAgentsScreen(props?: { readonly inspector?: ThreadAgentsIn
         projection: subagentsSource,
         shells: descendantShells,
         excludedChildIds,
-        unansweredChildIds: older.unanswered,
+        failedLookupIds: older.failedLookups,
         resolve: m,
       }),
-    [descendantShells, excludedChildIds, m, older.unanswered, subagentsSource, threadRef.threadId],
+    [
+      descendantShells,
+      excludedChildIds,
+      m,
+      older.failedLookups,
+      subagentsSource,
+      threadRef.threadId,
+    ],
   );
   const sections = useMemo(() => agentSections(overview.rows), [overview.rows]);
   const reachSubagents = useMemo(

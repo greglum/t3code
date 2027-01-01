@@ -311,7 +311,7 @@ export function ThreadAgentsSheet(props: ThreadAgentsSheetProps) {
     projection: subagentsSource,
     shells: descendantShells,
     excludedChildIds: useAtomValue(environmentThreadShells.excludedSubagentIdsAtom(target)),
-    unansweredChildIds: older.unanswered,
+    failedLookupIds: older.failedLookups,
     resolve: messages,
   });
   const reachSubagents = [

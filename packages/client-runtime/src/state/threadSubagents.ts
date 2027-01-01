@@ -42,20 +42,20 @@ function isGoneChildSubagent(
 }
 
 /**
- * A child can work again after its parent recorded how it ended. Until the lookup of its own thread
- * answers, a recorded ending is unconfirmed, so the child shows as idle. A workflow's record is
- * the only source of its status, so it stays.
+ * A child can work again after its parent recorded how it ended. Once the lookup of its own thread
+ * fails, that ending is unconfirmed, so the child shows as idle until it is answered. A workflow's
+ * record is the only source of its status, so it stays.
  */
 export function withUnconfirmedEndings<P extends Pick<Projection, "subagents">>(
   projection: P,
-  unansweredChildIds: ReadonlySet<ThreadId> | undefined,
+  failedLookupIds: ReadonlySet<ThreadId> | undefined,
   shells: ReadonlyArray<OrchestrationV2ThreadShell>,
 ): P {
-  if (!unansweredChildIds?.size) return projection;
+  if (!failedLookupIds?.size) return projection;
   const shellIds = new Set(shells.map((shell) => shell.id));
   const subagents = projection.subagents.map((subagent) =>
     subagent.childThreadId !== null &&
-    unansweredChildIds.has(subagent.childThreadId) &&
+    failedLookupIds.has(subagent.childThreadId) &&
     !shellIds.has(subagent.childThreadId) &&
     subagent.workflow === undefined &&
     isTerminalSubagentStatus(subagent.status)
@@ -514,13 +514,13 @@ export function deriveThreadSubagentsOverview(input: {
   readonly reopenedRemoteTaskIds?: ReadonlySet<NodeId> | undefined;
   readonly isThreadHidden?: ((threadId: ThreadId) => boolean) | undefined;
   readonly excludedChildIds?: ReadonlySet<ThreadId> | null;
-  readonly unansweredChildIds?: ReadonlySet<ThreadId>;
+  readonly failedLookupIds?: ReadonlySet<ThreadId>;
   readonly resolve?: M;
 }): ThreadSubagentsOverview {
   const resolve = input.resolve ?? mSource;
   const projection =
     input.projection &&
-    withUnconfirmedEndings(input.projection, input.unansweredChildIds, input.shells);
+    withUnconfirmedEndings(input.projection, input.failedLookupIds, input.shells);
   const { eligible, rolledBackOnlyChildThreadIds } = partitionProjectionSubagents(projection);
   const focusRunId = resolveFocusSubagentRunId(projection, eligible);
   const latestByChildThread = selectLatestSubagentsByChildThread(eligible);

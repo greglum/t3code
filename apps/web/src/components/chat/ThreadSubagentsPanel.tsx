@@ -902,7 +902,7 @@ export function ThreadSubagentsPanel({ threadRef }: { readonly threadRef: Scoped
     reopenedRemoteTaskIds: reopenedRemoteTasks,
     isThreadHidden: (targetId) => hiddenKeys.has(threadKey({ environmentId, threadId: targetId })),
     excludedChildIds: useAtomValue(environmentThreadShells.excludedSubagentIdsAtom(threadRef)),
-    unansweredChildIds: older.unanswered,
+    failedLookupIds: older.failedLookups,
     resolve: m,
   });
 

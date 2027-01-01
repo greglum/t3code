@@ -218,17 +218,17 @@ describe("deriveThreadSubagentsOverview", () => {
     expect(derive(false).totalCount).toBe(3);
   });
 
-  it("shows a finished child as idle until the lookup of its thread answers", () => {
+  it("shows a finished child as idle when the lookup of its thread failed", () => {
     const ids = ["done", "broken", "live"].map((id) => ThreadId.make(id));
     const subagents = (["completed", "failed", "running"] as const).map((status, index) =>
       subagent({ id: ids[index]!, childThreadId: ids[index]!, status, result: "Recorded" }),
     );
-    const statuses = (unanswered: ReadonlySet<ThreadId>) => {
+    const statuses = (failed: ReadonlySet<ThreadId>) => {
       const overview = deriveThreadSubagentsOverview({
         currentThreadId: parentId,
         projection: { runs: [run("run-1", "running")], subagents },
         shells: [],
-        unansweredChildIds: unanswered,
+        failedLookupIds: failed,
       });
       return Object.fromEntries(overview.rows.map((row) => [row.childThreadId, row.status]));
     };

@@ -49,11 +49,11 @@ interface MountedRows {
   readonly rows: Atom.Atom<ReadonlyArray<OrchestrationV2ThreadFamily> | null>;
   readonly count: number;
 }
-type OlderSubagents = Pick<FamilyPages, "next" | "status"> & Pick<ChildReads, "unanswered">;
+type OlderSubagents = Pick<FamilyPages, "next" | "status"> & Pick<ChildReads, "failedLookups">;
 const ALL_SUBAGENTS_READ: OlderSubagents = {
   next: undefined,
   status: "ready",
-  unanswered: new Set(),
+  failedLookups: new Set(),
 };
 const NO_OLDER_SUBAGENTS = Atom.make(false);
 const EMPTY_MOUNTS: ReadonlyMap<string, MountedRows> = new Map();
@@ -90,6 +90,8 @@ interface ChildReads {
   readonly unanswered: ReadonlySet<ThreadId>;
   /** The lookups that failed, for the next retry. */
   readonly failed: ReadonlyArray<ReadonlyArray<ThreadId>>;
+  /** The children of a failed lookup that nothing has answered for since, even while it is retried. */
+  readonly failedLookups: ReadonlySet<ThreadId>;
   readonly reads: ReadonlyArray<OrchestrationV2ThreadFamily>;
 }
 
@@ -299,16 +301,16 @@ export function createThreadFamilyAtoms<R, ER, E>(
     Atom.make((get): OlderSubagents => {
       if (!get(mountsAtom(parseFamilyKey(key)[0])).has(`family:${key}`)) return ALL_SUBAGENTS_READ;
       const { first, next, status } = get(familyPagesAtom(key));
-      const { failed, unanswered } = get(childReadsAtom(key));
+      const { failed, failedLookups } = get(childReadsAtom(key));
       // A page whose refresh failed keeps its old rows, which can be out of date.
       const stale = first === "failed" || failed.length > 0;
-      return { next, status: status === "ready" && stale ? "failed" : status, unanswered };
+      return { next, status: status === "ready" && stale ? "failed" : status, failedLookups };
     }).pipe(
       Atom.withEquality<OlderSubagents>(
         (a, b) =>
           a.next === b.next &&
           a.status === b.status &&
-          setElementsEqual(a.unanswered, b.unanswered),
+          setElementsEqual(a.failedLookups, b.failedLookups),
       ),
     ),
   );
@@ -340,6 +342,8 @@ export function createThreadFamilyAtoms<R, ER, E>(
     let batches: ReadonlyArray<{
       readonly threadIds: ReadonlyArray<ThreadId>;
       readonly read: OrchestrationV2ThreadFamily | null;
+      /** Its last answer was a failure, also while it is asked again. */
+      readonly lost: boolean;
     }> = [];
     return Atom.make((get): ChildReads => {
       if (Option.isNone(get.self())) batches = [];
@@ -352,32 +356,36 @@ export function createThreadFamilyAtoms<R, ER, E>(
       const { retained } = get(sessionAtom(environmentId));
       // With every page read, a child in none of them is gone, so no lookup is left to wait for.
       const partial = pagesStatus !== "ready" || pages?.at(-1)?.olderSubagents !== undefined;
+      const paged = new Set(pages?.flatMap(({ threads }) => threads.map(({ id }) => id)));
       if (pages !== null && partial) {
-        const paged = new Set(pages.flatMap(({ threads }) => threads.map(({ id }) => id)));
         const known = new Set([...paged, ...batches.flatMap(({ threadIds }) => threadIds)]);
         const missing = new Set<ThreadId>();
         for (const { childThreadId: id } of subagents) {
           if (id !== null && !known.has(id)) missing.add(id);
         }
         const added = Arr.chunksOf([...missing].sort(), THREAD_FAMILY_REQUEST_LIMIT);
-        batches = [...batches, ...added.map((threadIds) => ({ threadIds, read: null }))].map(
-          ({ threadIds, read }) => {
-            const result = get(readFor(environmentId, { threadId, threadIds }));
-            const answer = threadFamilyRead(result);
-            const open = answer === "settled" ? [] : threadIds.filter((id) => !paged.has(id));
-            for (const id of open) unanswered.add(id);
-            if (answer === "failed" && open.length > 0) failed.push(threadIds);
-            return {
-              threadIds,
-              read: selectEnvironmentQueryData(result) ?? (retained ? read : null),
-            };
-          },
-        );
+        batches = [
+          ...batches,
+          ...added.map((threadIds) => ({ threadIds, read: null, lost: false })),
+        ].map(({ threadIds, read, lost }) => {
+          const result = get(readFor(environmentId, { threadId, threadIds }));
+          const answer = threadFamilyRead(result);
+          const open = answer === "settled" ? [] : threadIds.filter((id) => !paged.has(id));
+          for (const id of open) unanswered.add(id);
+          if (answer === "failed" && open.length > 0) failed.push(threadIds);
+          return {
+            threadIds,
+            read: selectEnvironmentQueryData(result) ?? (retained ? read : null),
+            lost: answer === "failed" || (answer === "pending" && lost),
+          };
+        });
       } else if (pages !== null || !retained) {
         batches = [];
       }
       const reads = batches.flatMap(({ read }) => (read === null ? [] : [read]));
-      return { status, subagents, unanswered, failed, reads };
+      const lost = batches.flatMap(({ threadIds, lost }) => (lost ? threadIds : []));
+      const failedLookups = new Set(lost.filter((id) => !paged.has(id)));
+      return { status, subagents, unanswered, failed, failedLookups, reads };
     }).pipe(Atom.withLabel(`environment-thread-family-children:${key}`));
   });
   const retryChildReads = (
@@ -606,8 +614,8 @@ export function createThreadFamilyAtoms<R, ER, E>(
       childReadsAtom(familyKey(environmentId, threadId)),
     /**
      * A mounted family's paging; `next` is there while older subagents are left to read, and
-     * `failed` means `loadOlderSubagents` has something to retry. Nobody has confirmed yet how the
-     * `unanswered` children ended. Never starts a read itself.
+     * `failed` means `loadOlderSubagents` has something to retry. How the children in
+     * `failedLookups` ended is unconfirmed until they are answered. Never starts a read itself.
      */
     olderSubagentsAtom: (environmentId: EnvironmentId, threadId: ThreadId) =>
       olderSubagentsAtom(familyKey(environmentId, threadId)),
