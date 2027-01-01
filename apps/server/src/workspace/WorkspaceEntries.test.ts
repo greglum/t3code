@@ -205,16 +205,18 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceEntries", (it) => {
           listed.entries.flatMap((entry) => (entry.ignored ? [entry.path] : [])).toSorted(),
         ).toEqual([...logs, "src/out"].toSorted());
 
-        // A folder this wide asks the index only about paths an ignore rule matches.
+        // A folder this wide asks the index only about untracked paths an ignore rule matches.
         yield* writeTextFile(cwd, "wide/.gitignore", "*.log\n");
         yield* writeTextFile(cwd, "wide/forced.log");
         yield* git(cwd, ["add", "--force", "wide"]);
         yield* writeTextFile(cwd, "wide/debug.log");
-        yield* Effect.forEach(
-          Array.from({ length: 512 }, (_, index) => `wide/new-${index}.ts`),
-          (file) => writeTextFile(cwd, file),
-          { concurrency: 16, discard: true },
-        );
+        const addFiles = (folder: string) =>
+          Effect.forEach(
+            Array.from({ length: 512 }, (_, index) => `${folder}/new-${index}.ts`),
+            (file) => writeTextFile(cwd, file),
+            { concurrency: 16, discard: true },
+          );
+        yield* addFiles("wide");
         const ignoredInWide = list("wide").pipe(
           Effect.map(({ entries }) =>
             entries.flatMap((entry) => (entry.ignored ? [entry.path] : [])),
@@ -222,13 +224,25 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceEntries", (it) => {
         );
         checks.length = 0;
         expect(yield* ignoredInWide).toEqual(["wide/debug.log"]);
-        expect(checks.map((paths) => paths.toSorted())).toEqual([
-          ["./wide/debug.log", "./wide/forced.log"],
-        ]);
+        expect(checks).toEqual([["./wide/debug.log"]]);
         // Without the index, Git would miss rules that sparse checkout left out.
         yield* git(cwd, ["update-index", "--skip-worktree", "wide/.gitignore"]);
         yield* fileSystem.remove(path.join(cwd, "wide/.gitignore"));
         expect(yield* ignoredInWide).toEqual(["wide/debug.log"]);
+
+        // Git still tracks a glob-named file after its ignored folder changes only in case.
+        yield* git(cwd, ["config", "core.ignorecase", "true"]);
+        yield* writeTextFile(cwd, ".gitignore", "routes/\n");
+        yield* writeTextFile(cwd, "routes/[id].tsx");
+        yield* git(cwd, ["add", "--force", "routes"]);
+        yield* fileSystem.remove(path.join(cwd, "routes"), { recursive: true });
+        yield* writeTextFile(cwd, "ROUTES/[id].tsx");
+        yield* addFiles("ROUTES");
+        const routes = (yield* list("ROUTES")).entries;
+        expect(routes).toHaveLength(513);
+        expect(routes.filter((entry) => !entry.ignored).map((entry) => entry.path)).toEqual([
+          "ROUTES/[id].tsx",
+        ]);
       }),
     );
 
