@@ -65,6 +65,35 @@ function makeWorkerLayer(
   );
 }
 
+const enqueueCapture = Effect.fnUntraced(function* (name: string, cwd?: string) {
+  const outbox = yield* EffectOutbox.EffectOutboxV2;
+  const sql = yield* SqlClient.SqlClient;
+  const scopeId = CheckpointScopeId.make(`scope:${name}`);
+  const threadId = ThreadId.make(`thread:${name}`);
+  if (cwd !== undefined) {
+    yield* sql`
+      INSERT INTO orchestration_v2_projection_checkpoint_scopes (
+        scope_id, thread_id, node_id, kind, ordinal_within_parent, advances_app_run_count,
+        created_at, payload_json
+      )
+      VALUES (
+        ${scopeId}, ${threadId}, 'node', 'root_run', 0, 1, '2027-01-01T00:00:00.000Z',
+        ${JSON.stringify({ cwd })}
+      )
+    `;
+  }
+  yield* outbox.enqueue([
+    {
+      id: name,
+      commandId: CommandId.make(`command:${name}`),
+      threadId,
+      request: { type: "checkpoint.capture", runId: RunId.make(`run:${name}`), scopeId },
+    },
+  ]);
+  // Claims take equally old effects in id order.
+  yield* TestClock.adjust("1 milli");
+});
+
 it.layer(layerTest)("EffectOutboxV2 and EffectWorkerV2", (it) => {
   it.effect("keeps one durable effect across command retries and executes it once", () =>
     Effect.gen(function* () {
@@ -747,6 +776,98 @@ it.layer(layerTest)("EffectOutboxV2 and EffectWorkerV2", (it) => {
         yield* Effect.forEach(effects, (effect) => outbox.awaitSettled(effect.id));
       }).pipe(Effect.provide(layerWorker), Effect.scoped);
     }),
+  );
+
+  it.effect("a spare worker skips a folder that is already capturing", () =>
+    Effect.gen(function* () {
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      const sql = yield* SqlClient.SqlClient;
+      const claim = (lane: EffectOutbox.EffectLane) =>
+        outbox
+          .claimNext({ workerId: "worker", lane })
+          .pipe(Effect.map((effect) => Option.getOrUndefined(effect)?.id));
+      for (const name of ["busy-0", "busy-1", "busy-2"]) yield* enqueueCapture(name, "/repo/busy");
+      yield* enqueueCapture("other", "/repo/other");
+      const deleted = ThreadId.make("thread:deleted");
+      yield* outbox.enqueue([
+        {
+          id: "purge",
+          commandId: CommandId.make("command:purge"),
+          threadId: deleted,
+          request: { type: "thread-content.purge" },
+        },
+      ]);
+      assert.equal(yield* claim("housekeeping"), "busy-0");
+      assert.equal(yield* claim("spare"), "other");
+      assert.isUndefined(yield* claim("spare"));
+      // Work it may not claim must not look overdue, or an idle worker would poll for it.
+      assert.isTrue(Option.isNone(yield* outbox.nextClaimableAt({ lane: "spare" })));
+
+      // A row whose folder cannot be read, waiting or running, stops no claim.
+      yield* enqueueCapture("no-scope");
+      yield* enqueueCapture("bad-scope", "/repo/bad");
+      yield* enqueueCapture("bad-request", "/repo/bad");
+      yield* enqueueCapture("healthy", "/repo/healthy");
+      yield* sql`
+        UPDATE orchestration_v2_projection_checkpoint_scopes SET payload_json = '{"cwd":'
+        WHERE scope_id = 'scope:bad-scope'
+      `;
+      yield* sql`
+        UPDATE orchestration_v2_effect_outbox SET payload_json = '{"type":'
+        WHERE effect_id IN ('bad-request', 'other')
+      `;
+      assert.deepEqual(yield* Effect.replicateEffect(claim("spare"), 4), [
+        "no-scope",
+        "bad-scope",
+        "healthy",
+        undefined,
+      ]);
+      assert.deepEqual(
+        yield* sql`SELECT status FROM orchestration_v2_effect_outbox WHERE effect_id = 'bad-request'`,
+        [{ status: "failed" }],
+      );
+
+      yield* outbox.succeed({ effectId: "busy-0", workerId: "worker" });
+      assert.equal(yield* claim("spare"), "busy-1");
+    }).pipe(Effect.provide(Layer.fresh(layerTest))),
+  );
+
+  it.effect(
+    "one folder fills only the housekeeping lane, and another folder's capture starts",
+    () =>
+      Effect.gen(function* () {
+        const outbox = yield* EffectOutbox.EffectOutboxV2;
+        const started = yield* Queue.unbounded<string>();
+        const layerWorker = makeWorkerLayer("busy-folder-worker", outbox, (effect) =>
+          Queue.offer(started, effect.id).pipe(Effect.andThen(Effect.never)),
+        );
+        yield* Effect.gen(function* () {
+          for (let index = 0; index < 9; index++)
+            yield* enqueueCapture(`busy-${index}`, "/repo/busy");
+          yield* EffectWorker.runDaemonWithOptions().pipe(Effect.forkScoped);
+          assert.deepEqual(yield* Queue.takeN(started, 4), [
+            "busy-0",
+            "busy-1",
+            "busy-2",
+            "busy-3",
+          ]);
+          // Captures already waiting on a folder skip after one times out, which takes 30 seconds.
+          yield* TestClock.adjust("29 seconds");
+          assert.equal(yield* Queue.size(started), 0);
+          yield* TestClock.adjust("1 second");
+          assert.deepEqual(yield* Queue.takeN(started, 4), [
+            "busy-4",
+            "busy-5",
+            "busy-6",
+            "busy-7",
+          ]);
+
+          yield* TestClock.adjust("1 minute");
+          yield* enqueueCapture("other", "/repo/other");
+          yield* outbox.notifyAvailable(["housekeeping"]);
+          assert.equal(yield* Queue.take(started), "other");
+        }).pipe(Effect.provide(layerWorker), Effect.scoped);
+      }).pipe(Effect.provide(Layer.fresh(layerTest))),
   );
 
   it.effect("starts later thread work behind a delegated-task stop that never returns", () =>

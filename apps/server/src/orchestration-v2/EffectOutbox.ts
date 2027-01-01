@@ -178,7 +178,9 @@ export const PROCESS_BOUND_EFFECT_TYPES = [
   "runtime-request.respond",
 ] as const satisfies ReadonlyArray<OrchestrationEffectRequestV2["type"]>;
 
-export const EFFECT_LANES = ["control", "turns", "titles", "housekeeping"] as const;
+// "spare" helps with housekeeping, except deleted threads' cleanup and captures of a folder that is
+// already capturing. Those run one at a time, so one folder can fill housekeeping just by waiting.
+export const EFFECT_LANES = ["control", "turns", "titles", "housekeeping", "spare"] as const;
 export type EffectLane = (typeof EFFECT_LANES)[number];
 
 // Each lane has its own worker pool, so a wedged provider turn cannot starve a Stop or a cleanup.
@@ -212,6 +214,7 @@ const EFFECT_TYPES_BY_LANE: Record<
     turns: [],
     titles: [],
     housekeeping: [],
+    spare: [],
   };
   for (const [effectType, lane] of Object.entries(EFFECT_LANE_BY_TYPE) as Array<
     [OrchestrationEffectRequestV2["type"], EffectLane]
@@ -429,6 +432,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
       turns: yield* Queue.dropping<void>(64),
       titles: yield* Queue.dropping<void>(64),
       housekeeping: yield* Queue.dropping<void>(64),
+      spare: yield* Queue.dropping<void>(64),
     } satisfies Record<EffectLane, Queue.Queue<void>>;
     const cancellationSignals = new Map<string, Deferred.Deferred<void>>();
     const settledSignals = new Map<string, Deferred.Deferred<void>>();
@@ -448,7 +452,8 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
         { length: Math.min(64, Math.max(0, Math.floor(count))) },
         () => undefined,
       );
-      return Effect.forEach(lanes, (lane) => Queue.offerAll(available[lane], tokens), {
+      const woken = new Set(lanes.includes("housekeeping") ? [...lanes, "spare" as const] : lanes);
+      return Effect.forEach(woken, (lane) => Queue.offerAll(available[lane], tokens), {
         discard: true,
       });
     };
@@ -477,6 +482,14 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
         Effect.orElseSucceed(() => EFFECT_LANES),
         Effect.flatMap((lanes) => notifyAvailable(lanes)),
       );
+    // The cwd text CheckpointService locks on, or null when a row is missing or unreadable.
+    const captureFolder = (effect: "candidate" | "running") => sql`(
+      SELECT CASE WHEN json_valid(scope.payload_json)
+        THEN json_extract(scope.payload_json, '$.cwd') END
+      FROM orchestration_v2_projection_checkpoint_scopes AS scope
+      WHERE scope.scope_id = CASE WHEN json_valid(${sql(effect)}.payload_json)
+        THEN json_extract(${sql(effect)}.payload_json, '$.scopeId') END
+    )`;
     // Retry backoff must block later effects so turns cannot race a pending rollback.
     const claimableCandidatePredicate = (
       availableBefore?: string,
@@ -525,14 +538,22 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
         AND ${
           lane === undefined
             ? sql`1 = 1`
-            : lane === "housekeeping"
+            : lane === "housekeeping" || lane === "spare"
               ? // Also claims types this build does not know (after a downgrade) so they fail as unreadable.
                 sql`candidate.effect_type NOT IN ${sql.in(
-                  EFFECT_LANES.filter((other) => other !== lane).flatMap(
+                  EFFECT_LANES.filter((other) => other !== "housekeeping").flatMap(
                     (other) => EFFECT_TYPES_BY_LANE[other],
                   ),
                 )}`
               : sql`candidate.effect_type IN ${sql.in(EFFECT_TYPES_BY_LANE[lane])}`
+        }
+        AND ${
+          lane === "spare"
+            ? sql`candidate.deleted_thread_cleanup = 0 AND (${captureFolder("candidate")} IN (
+                SELECT ${captureFolder("running")} FROM orchestration_v2_effect_outbox AS running
+                WHERE running.status = 'running' AND running.effect_type = 'checkpoint.capture'
+              )) IS NOT TRUE`
+            : sql`1 = 1`
         }
         AND NOT EXISTS (
           SELECT 1
