@@ -136,6 +136,9 @@ const MIN_PATHS_FOR_SPLIT_CHECK = 48;
 /** Roughly 10,000 tracked files. */
 const LARGE_GIT_INDEX_BYTES = 1024 * 1024;
 
+/** Index bytes `git check-ignore` may scan for a folder, about 50 ms, before asking without it. */
+const MAX_IGNORE_CHECK_SCAN_BYTES = 512 * 1024 * 1024;
+
 /** A branch HEAD is `ref: refs/heads/<name>`; a longer file is not one to trust. */
 const HEAD_READ_LIMIT = 512;
 
@@ -250,17 +253,17 @@ export const make = Effect.gen(function* () {
   };
 
   // Only a hint for whether another Git process pays off. A `.git` link is not followed here
-  // either, so its index counts as large. Outside a repository there is nothing to look up.
-  const mayHaveLargeGitIndex = async (cwd: string) => {
+  // either, so its index counts as just large. Outside a repository there is nothing to look up.
+  const estimateGitIndexBytes = async (cwd: string) => {
     for (let directory = cwd; ; directory = path.dirname(directory)) {
       const gitDir = path.join(directory, ".git");
       const info = await NodeFSP.lstat(gitDir).catch(() => undefined);
       if (info?.isDirectory()) {
         const index = await NodeFSP.lstat(path.join(gitDir, "index")).catch(() => undefined);
-        return index !== undefined && index.size >= LARGE_GIT_INDEX_BYTES;
+        return index?.size ?? 0;
       }
-      if (info !== undefined) return true;
-      if (path.dirname(directory) === directory) return false;
+      if (info !== undefined) return LARGE_GIT_INDEX_BYTES;
+      if (path.dirname(directory) === directory) return 0;
     }
   };
 
@@ -673,12 +676,12 @@ export const make = Effect.gen(function* () {
         let gitPrefix = "";
         // stdin avoids argument limits; ignore classification is optional without git/repositories.
         // ./ avoids leading : pathspec magic; check-ignore rejects --literal-pathspecs.
-        const checkIgnore = (paths: ReadonlyArray<string>) =>
+        const checkIgnore = (paths: ReadonlyArray<string>, ...options: ReadonlyArray<string>) =>
           vcsProcess
             .run({
               operation: "WorkspaceEntries.list",
               command: "git",
-              args: ["-c", "core.fsmonitor=false", "check-ignore", "-z", "--stdin"],
+              args: ["-c", "core.fsmonitor=false", "check-ignore", ...options, "-z", "--stdin"],
               cwd: path.join(normalizedCwd, gitRoot),
               stdin: `${paths.map((entryPath) => `./${entryPath.slice(gitPrefix.length)}`).join("\0")}\0`,
               allowNonZeroExit: true,
@@ -721,45 +724,85 @@ export const make = Effect.gen(function* () {
         // check-ignore scans the index per path, so leave out the children one ls-files scan finds
         // tracked. Keep the index for the rest: it can hold skip-worktree .gitignore files.
         const isWide = plainFileCount >= MIN_FILES_FOR_TRACKED_LOOKUP;
-        let splitCheck = false;
-        if (
+        const indexBytes =
+          !throughSymlink && plainPaths.length >= MIN_CHILDREN_FOR_TRACKED_LOOKUP
+            ? yield* Effect.promise(() => estimateGitIndexBytes(path.join(normalizedCwd, gitRoot)))
+            : 0;
+        const findTracked =
           !throughSymlink &&
-          (isWide ||
-            (directoryGitPath !== "" &&
-              plainPaths.length >= MIN_CHILDREN_FOR_TRACKED_LOOKUP &&
-              (yield* Effect.promise(() =>
-                mayHaveLargeGitIndex(path.join(normalizedCwd, gitRoot)),
-              ))))
-        ) {
+          (isWide || (directoryGitPath !== "" && indexBytes >= LARGE_GIT_INDEX_BYTES));
+        // --no-index skips those scans, so only the paths it reports need them. It misses rules in
+        // a .gitignore that sparse checkout keeps only in the index, which ls-files can report.
+        const askWithoutIndex = plainPaths.length * indexBytes >= MAX_IGNORE_CHECK_SCAN_BYTES;
+        let splitCheck = false;
+        if (findTracked || askWithoutIndex) {
           const directoryPrefix = directoryGitPath && `${directoryGitPath}/`;
-          const pathspecs = [`:(glob)${directoryPrefix}*`];
+          const pathspecs: string[] = [];
+          if (findTracked) pathspecs.push(`:(glob)${directoryPrefix}*`);
           // A folder counts as tracked once a file in it is. One tracked only deeper stays unknown.
-          if (!isWide && plainFileCount < plainPaths.length) {
+          if (findTracked && !isWide && plainFileCount < plainPaths.length) {
             pathspecs.push(`:(glob)${directoryPrefix}*/*`);
           }
-          const tracked = yield* vcsProcess
-            .run({
-              operation: "WorkspaceEntries.list",
-              command: "git",
-              args: [
-                "-c",
-                "core.fsmonitor=false",
-                "ls-files",
-                "-z",
-                "--cached",
-                "--",
-                ...pathspecs,
-              ],
-              cwd: path.join(normalizedCwd, gitRoot),
-              allowNonZeroExit: true,
-              timeoutMs: 10_000,
-              maxOutputBytes: 1024 * 1024,
-              outputMode: "error",
-            })
-            .pipe(Effect.orElseSucceed(() => undefined));
-          if (tracked?.exitCode === 0 && !tracked.stdoutInvalidUtf8) {
+          const lookUp = (...extraPathspecs: ReadonlyArray<string>) =>
+            vcsProcess
+              .run({
+                operation: "WorkspaceEntries.list",
+                command: "git",
+                args: [
+                  "-c",
+                  "core.fsmonitor=false",
+                  "ls-files",
+                  "-t",
+                  "-z",
+                  "--cached",
+                  "--",
+                  ...pathspecs,
+                  ...extraPathspecs,
+                ],
+                cwd: path.join(normalizedCwd, gitRoot),
+                allowNonZeroExit: true,
+                timeoutMs: 10_000,
+                maxOutputBytes: 2 * 1024 * 1024,
+                outputMode: "error",
+              })
+              .pipe(
+                // Null marks an answer that is too long or not UTF-8.
+                Effect.map((result) => (result.stdoutInvalidUtf8 ? null : result)),
+                Effect.catchTags({ VcsProcessOutputLimitError: () => Effect.succeed(null) }),
+                Effect.orElseSucceed(() => undefined),
+              );
+          const [found, matches] = yield* Effect.all(
+            [
+              askWithoutIndex ? lookUp(":(top)*.gitignore") : lookUp(),
+              askWithoutIndex
+                ? checkIgnore(
+                    directoryGitPath ? [...plainPaths, target.relativePath] : plainPaths,
+                    "--no-index",
+                  )
+                : Effect.undefined,
+            ],
+            { concurrency: 2 },
+          );
+          // .gitignore paths elsewhere can cause that, so ask once more for tracked files alone.
+          const askAgain = findTracked && askWithoutIndex && found === null;
+          const tracked = askAgain ? yield* lookUp() : found;
+          let hasIndexOnlyRules = true;
+          if (tracked?.exitCode === 0) {
+            // Each record is a status letter, a space and a path.
+            const records = tracked.stdout.split("\0");
+            // `H` is an ordinary file; sparse checkout may have left out others, such as `S`. Only
+            // rules in this folder or above it apply to the children.
+            if (!askAgain)
+              hasIndexOnlyRules = records.some((record) => {
+                const folder = /^[^H] (.*)\.gitignore$/s.exec(record)?.[1];
+                return (
+                  folder !== undefined &&
+                  (directoryPrefix.startsWith(folder) || /^(?:\.\.\/)+$/.test(folder))
+                );
+              });
             const trackedPaths = new Set(
-              tracked.stdout.split("\0").map((trackedPath) => {
+              records.map((record) => {
+                const trackedPath = record.slice(2);
                 const slash = trackedPath.indexOf("/", directoryPrefix.length);
                 return slash === -1 ? trackedPath : trackedPath.slice(0, slash);
               }),
@@ -768,7 +811,29 @@ export const make = Effect.gen(function* () {
           }
           // A mostly untracked folder gains nothing from the lookup, so scan in two halves at
           // once to win back the time it took.
-          splitCheck = !isWide && plainPaths.length >= MIN_PATHS_FOR_SPLIT_CHECK;
+          splitCheck = findTracked && !isWide && plainPaths.length >= MIN_PATHS_FOR_SPLIT_CHECK;
+          if (
+            !hasIndexOnlyRules &&
+            (matches?.exitCode === 0 || matches?.exitCode === 1) &&
+            !matches.stdoutTruncated
+          ) {
+            const matchedPaths = new Set(matches.stdout.split("\0"));
+            const isMatched = (p: string) => matchedPaths.has(`./${p.slice(gitPrefix.length)}`);
+            plainPaths = plainPaths.filter(isMatched);
+            // An ignored folder answers for its children, except for names with glob characters.
+            if (
+              directoryGitPath !== "" &&
+              !isGlobPath(directoryGitPath) &&
+              plainPaths.length === entries.length &&
+              isMatched(target.relativePath) &&
+              (yield* checkIgnore([target.relativePath]))?.exitCode === 0
+            ) {
+              return {
+                entries: entries.map((entry) => ({ ...entry, ignored: true })),
+                truncated: false,
+              };
+            }
+          }
         }
         const checkSize = splitCheck
           ? Math.min(IGNORE_CHECK_CHUNK_SIZE, Math.ceil(plainPaths.length / 2))
