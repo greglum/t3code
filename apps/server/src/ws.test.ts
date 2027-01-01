@@ -4023,7 +4023,8 @@ it.effect("getThreadFamily pages a large family without losing a row or a row's 
     // so each page's rows need ancestors a later page also holds.
     let deepest = rootId;
     for (const depth of [0, 1, 2, 3, 4, 5]) deepest = yield* seed(`z${depth}`, deepest);
-    for (const index of [1, 2, 3, 4, 5]) yield* seed(`a${index}`, rootId);
+    // SQLite sorts the last two the other way round from JavaScript, and a page ends between them.
+    for (const name of ["a1", "b1", "b2", "a\u{1f600}", "a\ue000"]) yield* seed(name, rootId);
     const archivedId = yield* seed("archived", rootId, true);
 
     const call = yield* makeOmittableShellWireCaller();

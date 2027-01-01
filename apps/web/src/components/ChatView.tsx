@@ -337,7 +337,7 @@ import {
 import { holdBrowserTraceUploads } from "../state/browserTraceUpload";
 import { hostEnvironmentIdAtom } from "../state/primaryEnvironment";
 import { FORK_UNAVAILABLE } from "@t3tools/client-runtime/state/composer-dispatch";
-import { environmentThreadDetails, threadEnvironment } from "../state/threads";
+import { environmentThreadDetails, threadEnvironment, threadFamilies } from "../state/threads";
 import {
   resolveProviderMentionSkillsForCwd,
   resolveProvidersForCwd,
@@ -2410,6 +2410,7 @@ export default function ChatView(props: ChatViewProps) {
   const subagentsOwnerRef = isServerThread && !embedded ? activeThreadRef : null;
   const rawChildSubagentShells = useDescendantSubagentShells(subagentsOwnerRef);
   const excludedChildIds = useExcludedSubagentIds(subagentsOwnerRef);
+  const hasOlderSubagents = useAtomValue(threadFamilies.hasOlderSubagentsAtom(subagentsOwnerRef));
   const childSubagentShells = filterNonRolledBackSubagentShells(
     rawChildSubagentShells,
     rolledBackOnlyChildThreadIds,
@@ -2427,6 +2428,7 @@ export default function ChatView(props: ChatViewProps) {
     activeThreadId !== null &&
     (pendingSubagentTasks.length > 0 ||
       (activeThreadShell?.runningSubagentCount ?? 0) > 0 ||
+      hasOlderSubagents ||
       hasAnyThreadSubagents({
         currentThreadId: activeThreadId,
         projection: serverProjection,

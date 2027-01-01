@@ -1,9 +1,11 @@
 import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   ORCHESTRATION_V2_WS_METHODS,
+  type OrchestrationV2GetThreadFamilyInput,
   OrchestrationV2GetShellSnapshotError,
   type OrchestrationV2ShellSnapshot,
   type OrchestrationV2ThreadFamily,
+  type OrchestrationV2ThreadProjection,
   type OrchestrationV2ThreadShell,
 } from "@t3tools/contracts/orchestrationV2";
 import { describe, expect, it } from "@effect/vitest";
@@ -220,8 +222,14 @@ describe("createThreadFamilyAtoms", () => {
         yield* Queue.unbounded<
           Effect.Effect<OrchestrationV2ThreadFamily, OrchestrationV2GetShellSnapshotError>
         >();
+      const asked: OrchestrationV2GetThreadFamilyInput[] = [];
       const client = {
-        [ORCHESTRATION_V2_WS_METHODS.getThreadFamily]: () => Effect.flatten(Queue.take(replies)),
+        [ORCHESTRATION_V2_WS_METHODS.getThreadFamily]: (
+          input: OrchestrationV2GetThreadFamilyInput,
+        ) => {
+          asked.push(input);
+          return Effect.flatten(Queue.take(replies));
+        },
       } as unknown as WsRpcProtocolClient;
       const session = {
         client,
@@ -281,7 +289,16 @@ describe("createThreadFamilyAtoms", () => {
       const shellState = Atom.make<AsyncResult.AsyncResult<EnvironmentShellState>>(
         AsyncResult.success(shellAt(0)),
       );
-      const families = createThreadFamilyAtoms(runtime, () => shellState);
+      const source = Atom.make<Pick<OrchestrationV2ThreadProjection, "subagents"> | null>(null);
+      const setChildren = (...ids: ReadonlyArray<string>) =>
+        registry.set(source, {
+          subagents: ids.map((childThreadId) => ({ childThreadId, status: "completed" })),
+        } as unknown as Pick<OrchestrationV2ThreadProjection, "subagents">);
+      const families = createThreadFamilyAtoms(
+        runtime,
+        () => shellState,
+        () => source,
+      );
       const registry = yield* Effect.acquireRelease(Effect.sync(AtomRegistry.make), (registry) =>
         Effect.sync(() => registry.dispose()),
       );
@@ -327,6 +344,7 @@ describe("createThreadFamilyAtoms", () => {
       expect(mergedIds()).toEqual(["parent", "idle-child"]);
 
       // A large family comes in pages. A failed page keeps the rows before it and can be retried.
+      const ref = { environmentId: TARGET.environmentId, threadId: parent.id };
       const older = families.olderSubagentsAtom(TARGET.environmentId, parent.id);
       const loadOlder = () =>
         families.loadOlderSubagents(registry, TARGET.environmentId, parent.id);
@@ -335,27 +353,29 @@ describe("createThreadFamilyAtoms", () => {
         Stream.runHead,
       );
       registry.set(shellState, AsyncResult.success(shellAt(3)));
-      yield* Queue.offer(
-        replies,
-        Effect.succeed({
-          snapshotSequence: 6,
-          threads: [child],
-          olderSubagents: {
-            count: 1,
-            before: { updatedAt: "2026-10-01T00:00:00.000Z", threadId: child.id },
-          },
-        }),
-      );
+      const before = { updatedAt: "2026-10-01T00:00:00.000Z", threadId: child.id };
+      const firstPage = {
+        snapshotSequence: 6,
+        threads: [child],
+        olderSubagents: { count: 1, before },
+      };
+      yield* Queue.offer(replies, Effect.succeed(firstPage));
       yield* settle;
-      expect(registry.get(older)).toEqual({ count: 1, status: "ready" });
+      expect(registry.get(older)).toMatchObject({ count: 1, status: "ready" });
+      expect(registry.get(families.hasOlderSubagentsAtom(ref))).toBe(true);
+      // Asking about a thread nobody mounted starts no read.
+      const reads = asked.length;
+      const unmounted = { ...ref, threadId: ThreadId.make("unmounted") };
+      expect(registry.get(families.hasOlderSubagentsAtom(unmounted))).toBe(false);
+      expect(asked).toHaveLength(reads);
       loadOlder();
-      expect(registry.get(older)).toEqual({ count: 1, status: "pending" });
+      expect(registry.get(older)).toMatchObject({ count: 1, status: "pending" });
       yield* Queue.offer(
         replies,
         Effect.fail(new OrchestrationV2GetShellSnapshotError({ message: "read failed" })),
       );
       yield* olderSettles;
-      expect(registry.get(older)).toEqual({ count: 1, status: "failed" });
+      expect(registry.get(older)).toMatchObject({ count: 1, status: "failed" });
       expect(mergedIds()).toEqual(["parent", "idle-child"]);
       loadOlder();
       yield* Queue.offer(
@@ -363,8 +383,55 @@ describe("createThreadFamilyAtoms", () => {
         Effect.succeed({ snapshotSequence: 6, threads: [row("older-child")] }),
       );
       yield* olderSettles;
-      expect(registry.get(older)).toEqual({ count: 0, status: "ready" });
+      expect(registry.get(older)).toMatchObject({ count: 0, status: "ready" });
+      expect(registry.get(families.hasOlderSubagentsAtom(ref))).toBe(false);
       expect(mergedIds()).toEqual(["parent", "idle-child", "older-child"]);
+
+      // A child the parent names but no page has comes by id, with its real status. Older
+      // transcript pages name more children, and only those are asked for.
+      const childReads = families.childReadsAtom(TARGET.environmentId, parent.id);
+      const childrenSettle = AtomRegistry.toStream(registry, childReads).pipe(
+        Stream.filter(({ status }) => status === "settled"),
+        Stream.runHead,
+      );
+      setChildren("idle-child", "resumed", "deleted");
+      expect(registry.get(childReads).status).toBe("pending");
+      yield* Queue.offer(
+        replies,
+        Effect.succeed({ snapshotSequence: 6, threads: [row("resumed")] }),
+      );
+      yield* childrenSettle;
+      expect(asked.at(-1)?.threadIds).toEqual(["deleted", "resumed"]);
+      expect(mergedIds()).toEqual(["parent", "idle-child", "older-child", "resumed"]);
+      setChildren("oldest", "idle-child", "resumed", "deleted");
+      yield* Queue.offer(replies, Effect.succeed({ snapshotSequence: 6, threads: [] }));
+      yield* childrenSettle;
+      expect(asked.at(-1)?.threadIds).toEqual(["oldest"]);
+
+      // A cursor that does not move ends the paging instead of reading one page forever.
+      setChildren();
+      registry.set(shellState, AsyncResult.success(shellAt(4)));
+      yield* Queue.offer(replies, Effect.succeed(firstPage));
+      yield* Queue.offer(replies, Effect.succeed(firstPage));
+      yield* settle;
+      yield* olderSettles;
+      loadOlder();
+      yield* olderSettles;
+      expect(registry.get(older)).toMatchObject({ count: 0, status: "ready" });
+
+      // A page without `olderSubagents` can still leave out forks and their subagents.
+      registry.set(shellState, AsyncResult.success(shellAt(5)));
+      yield* Queue.offer(replies, Effect.succeed({ snapshotSequence: 8, threads: [child] }));
+      yield* settle;
+      yield* Queue.offer(
+        replies,
+        Effect.succeed({ snapshotSequence: 8, threads: [child, row("cousin")] }),
+      );
+      const whole = yield* Effect.promise(() =>
+        families.readWithFamily(registry, TARGET.environmentId, parent.id, mergedIds),
+      );
+      expect(asked.at(-1)?.subagentLimit).toBeUndefined();
+      expect(whole).toContain("cousin");
     }),
   );
 });

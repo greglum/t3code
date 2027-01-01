@@ -262,8 +262,9 @@ export function useThreadHasSubagents(target: AgentsTarget | null): boolean {
       : environmentThreadShells.quietThreadShellAtom(target),
     (shell) => (shell?.runningSubagentCount ?? 0) > 0,
   );
+  const hasOlder = useAtomValue(threadFamilies.hasOlderSubagentsAtom(target));
   if (target === null) return false;
-  if (hasRunningSubagent) return true;
+  if (hasRunningSubagent || hasOlder) return true;
   return hasAnyThreadSubagents({
     currentThreadId: target.threadId,
     projection: subagentsSource,
@@ -287,6 +288,7 @@ export function ThreadAgentsSheet(props: ThreadAgentsSheetProps) {
   useMountThreadFamily(target, "sheet");
   const excludedChildIds = useAtomValue(environmentThreadShells.excludedSubagentIdsAtom(target));
 
+  const hasOlder = useAtomValue(threadFamilies.hasOlderSubagentsAtom(target));
   const subagentsSource = useAtomValue(environmentThreadDetails.subagentsSourceAtom(target));
   const descendantShells = useAtomValue(environmentThreadShells.descendantSubagentsAtom(target));
   const parentShell = useQuietThreadShell(target)?.source ?? null;
@@ -401,9 +403,11 @@ export function ThreadAgentsSheet(props: ThreadAgentsSheetProps) {
       nestedScrollEnabled
       data={listItems}
       ListEmptyComponent={
-        <Text className="pt-6 text-center text-sm text-foreground-muted">
-          <T>No agents yet</T>
-        </Text>
+        hasOlder ? null : (
+          <Text className="pt-6 text-center text-sm text-foreground-muted">
+            <T>No agents yet</T>
+          </Text>
+        )
       }
       extraData={{ tree, selectedPhaseByWorkflow }}
       keyExtractor={(item) => item.key}

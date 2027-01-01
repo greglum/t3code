@@ -9,12 +9,10 @@ import {
   isListedThreadLineage,
   isOrchestrationV2WorkActive,
   isProviderNativeSubagentThread,
-  THREAD_FAMILY_REQUEST_LIMIT,
 } from "@t3tools/contracts/orchestrationV2";
 import { requestOutlivesRun } from "@t3tools/shared/agentAwareness";
 import { backgroundWorkNeedsUserAction } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import * as DateTime from "effect/DateTime";
-import * as Arr from "effect/Array";
 import * as Option from "effect/Option";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
@@ -29,7 +27,7 @@ import {
   threadFollowsConnection,
   threadRuntimeIsActive,
 } from "./models.ts";
-import { threadFamilyRead } from "./threadFamilies.ts";
+import { threadFamilyRead, type ThreadFamilyRead } from "./threadFamilies.ts";
 import { createListedThreadGroupsCache } from "./threadGroups.ts";
 import { hasUnseenPermissionDenial } from "./threadSettled.ts";
 import { hiddenThreadKeys, NO_HIDDEN_THREADS } from "./threadTagFilter.ts";
@@ -526,12 +524,11 @@ export function createEnvironmentThreadShellAtoms(input: {
     environmentId: EnvironmentId,
     threadId: ThreadId,
   ) => Atom.Atom<AsyncResult.AsyncResult<OrchestrationV2ThreadFamily, unknown>>;
-  /** A read of these threads alone, for children a partial family read does not settle. */
-  readonly threadRowsAtom?: (
+  /** The reads of the children a partial family leaves out (`createThreadFamilyAtoms`). */
+  readonly childReadsAtom?: (
     environmentId: EnvironmentId,
     threadId: ThreadId,
-    threadIds: ReadonlyArray<ThreadId>,
-  ) => Atom.Atom<AsyncResult.AsyncResult<OrchestrationV2ThreadFamily, unknown>>;
+  ) => Atom.Atom<{ readonly status: ThreadFamilyRead }>;
   readonly subagentsSourceAtom?: (
     ref: ScopedThreadRef,
   ) => Atom.Atom<Pick<ThreadStructure, "subagents"> | null>;
@@ -1501,44 +1498,17 @@ export function createEnvironmentThreadShellAtoms(input: {
   // missing, so new children that finished offline can show before the family catches up.
   const excludedSubagentIds = Atom.family((key: string) => {
     const ref = parseThreadKey(key);
-    // The children looked up so far. Older transcript pages add more, and each is asked for once.
-    let lookups: ReadonlyArray<ReadonlyArray<ThreadId>> = [];
     return Atom.make((get): ReadonlySet<ThreadId> | null => {
-      if (Option.isNone(get.self())) lookups = [];
       if (!input.subagentsSourceAtom || get(environmentRemovedAtom(ref.environmentId))) return null;
-      const family = get(input.threadFamilyAtom(ref.environmentId, ref.threadId));
-      let read = threadFamilyRead(family);
+      let read = threadFamilyRead(get(input.threadFamilyAtom(ref.environmentId, ref.threadId)));
+      if (read === "settled" && input.childReadsAtom) {
+        read = get(input.childReadsAtom(ref.environmentId, ref.threadId)).status;
+      }
       const previous = Option.getOrNull(get.self<ReadonlySet<ThreadId> | null>());
+      const removals = read === "settled" ? null : get(removalsAtom(ref.environmentId));
       const source = get(input.subagentsSourceAtom(ref));
       if (!source?.subagents.length) return read === "settled" ? null : previous;
       const present = new Set(get(descendantSubagentsAtomFamily(key)).map((shell) => shell.id));
-      // A partial family proves nothing about a child it lacks, so read those children alone.
-      if (
-        read === "settled" &&
-        AsyncResult.getOrElse(family, () => null)?.olderSubagents !== undefined
-      ) {
-        const asked = new Set(lookups.flat());
-        const missing = new Set<ThreadId>();
-        for (const { childThreadId: id, status } of source.subagents) {
-          if (id === null || present.has(id) || asked.has(id)) continue;
-          if (!isOrchestrationV2WorkActive(status)) missing.add(id);
-        }
-        lookups = [...lookups, ...Arr.chunksOf([...missing], THREAD_FAMILY_REQUEST_LIMIT)];
-        const removedAt = get(removalsAtom(ref.environmentId));
-        for (const threadIds of lookups) {
-          const rows = input.threadRowsAtom?.(ref.environmentId, ref.threadId, threadIds);
-          const lookup = rows === undefined ? AsyncResult.initial(true) : get(rows);
-          const answer = AsyncResult.getOrElse(lookup, () => null);
-          if (threadFamilyRead(lookup) !== "settled" || answer === null) {
-            read = "pending";
-            continue;
-          }
-          for (const { id } of answer.threads) {
-            if ((removedAt.get(id) ?? -1) <= answer.snapshotSequence) present.add(id);
-          }
-        }
-      }
-      const removals = read === "settled" ? null : get(removalsAtom(ref.environmentId));
       const excluded = new Set<ThreadId>();
       for (const { childThreadId, status } of source.subagents) {
         if (

@@ -110,6 +110,7 @@ export const environmentThreadDetails = createEnvironmentThreadDetailAtoms(threa
 export const threadFamilies = createThreadFamilyAtoms(
   connectionAtomRuntime,
   environmentShell.stateAtom,
+  environmentThreadDetails.subagentsSourceAtom,
 );
 export const threadEnvironment = createThreadEnvironmentAtoms(
   connectionAtomRuntime,
@@ -142,7 +143,7 @@ export const environmentThreadShells = createEnvironmentThreadShellAtoms({
   snapshotAtom: threadEnvironment.snapshotAtom,
   shellStateAtom: environmentShell.stateValueAtom,
   threadFamilyAtom: threadFamilies.familyAtom,
-  threadRowsAtom: threadFamilies.threadRowsAtom,
+  childReadsAtom: threadFamilies.childReadsAtom,
   subagentsSourceAtom: environmentThreadDetails.subagentsSourceAtom,
   hiddenThreadTagsAtom: serverEnvironment.hiddenThreadTagsAtom,
   threadGroupsEnabledAtom: serverEnvironment.threadGroupsEnabledAtom,

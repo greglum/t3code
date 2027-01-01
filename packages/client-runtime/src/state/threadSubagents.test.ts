@@ -7,7 +7,11 @@ import type {
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as DateTime from "effect/DateTime";
 
-import { deriveThreadSubagentsOverview, resolveSubagentStopTarget } from "./threadSubagents.ts";
+import {
+  deriveThreadSubagentsOverview,
+  resolveSubagentStopTarget,
+  unlistedSubagentCount,
+} from "./threadSubagents.ts";
 
 const at = (iso: string) => DateTime.makeUnsafe(iso);
 
@@ -211,6 +215,45 @@ describe("deriveThreadSubagentsOverview", () => {
     expect(settled.totalCount).toBe(2);
     // A family read still pending or failed cannot prove the child is gone.
     expect(derive(false).totalCount).toBe(3);
+  });
+
+  it("counts each agent once while older ones are still unread", () => {
+    const currentThreadId = ThreadId.make("thread-1");
+    const shell = (id: string, createdAt: string, status = "idle") =>
+      ({
+        id: ThreadId.make(id),
+        status,
+        activityRunStatus: status === "running" ? "running" : null,
+        createdAt: at(createdAt),
+        updatedAt: at("2026-06-25T00:00:00.000Z"),
+        lineage: {
+          rootThreadId: currentThreadId,
+          parentThreadId: currentThreadId,
+          relationshipToParent: "subagent",
+        },
+      }) as unknown as OrchestrationV2ThreadShell;
+    const read = shell("read", "2026-06-21T00:00:00.000Z");
+    // Older than the page: two the shell or a lookup brought, and two nobody has read.
+    const older = {
+      count: 4,
+      status: "ready" as const,
+      reads: [{ snapshotSequence: 1, threads: [read] }],
+      next: { updatedAt: "2026-06-20T12:00:00.000Z", threadId: read.id },
+    };
+    const shells = [
+      read,
+      shell("live", "2026-06-19T00:00:00.000Z", "running"),
+      shell("looked-up", "2026-06-19T00:00:00.000Z"),
+      shell("started-since", "2026-06-24T00:00:00.000Z", "running"),
+    ];
+    const overview = deriveThreadSubagentsOverview({
+      currentThreadId,
+      projection: null,
+      shells,
+      isThreadHidden: (id) => id === "looked-up",
+    });
+    expect(overview.totalCount).toBe(3);
+    expect(unlistedSubagentCount({ overview, shells, older })).toBe(2);
   });
 
   it("keeps an active grandchild under its settled parent", () => {

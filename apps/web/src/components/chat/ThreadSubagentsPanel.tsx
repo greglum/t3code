@@ -907,7 +907,7 @@ export function ThreadSubagentsPanel({ threadRef }: { readonly threadRef: Scoped
 
   const loadOlder = () =>
     threadFamilies.loadOlderSubagents(appAtomRegistry, environmentId, threadId);
-  const unlistedCount = unlistedSubagentCount(overview, older.count);
+  const unlistedCount = unlistedSubagentCount({ overview, shells: descendantShells, older });
   const totalCount = overview.totalCount + unlistedCount;
   // Unread subagents are finished, but how each one ended is unknown.
   const statusSummary = summarizeSubagentStatuses(
@@ -960,7 +960,8 @@ export function ThreadSubagentsPanel({ threadRef }: { readonly threadRef: Scoped
   };
 
   if (hiddenKeys.has(threadKey(threadRef))) return null;
-  if (overview.rows.length === 0) {
+  // Every loaded row can be hidden, such as a rolled-back turn's, with older ones left to read.
+  if (overview.rows.length === 0 && older.count === 0) {
     const loadingEmpty =
       familyReadState === "pending" ||
       (familyReadState !== "failed" &&

@@ -18,6 +18,7 @@ import {
   projectedSubagentsToRuntime,
   type SubagentWorkflowGroup,
 } from "./subagentRuntime.ts";
+import type { OlderSubagents } from "./threadFamilies.ts";
 import { selectLatestSubagentsByChildThread } from "./threadRelationships.ts";
 import { resolveActiveThreadRun } from "./threadWorkflows.ts";
 import { mSource } from "gt-i18n";
@@ -310,20 +311,30 @@ export interface ThreadSubagentsOverview {
   readonly totalCount: number;
   readonly liveCount: number;
   readonly settledCount: number;
+  /** Every thread behind the counts. */
+  readonly threadIds: ReadonlySet<ThreadId>;
 }
 
 /**
- * The thread's subagents the overview does not list. `olderCount` counts threads no family page has
- * read, so a row known only from the thread's own record is one of them.
+ * How many older subagents nothing here knows yet. The family's count leaves out only what its
+ * pages sent, so take off the ones the shell, a lookup or the thread's own record brought.
  */
-export function unlistedSubagentCount(
-  overview: Pick<ThreadSubagentsOverview, "rows">,
-  olderCount: number,
-): number {
-  const recordOnly = overview.rows.filter(
-    (row) => row.childThreadId !== null && row.childShell === null,
-  ).length;
-  return Math.max(0, olderCount - recordOnly);
+export function unlistedSubagentCount(input: {
+  readonly overview: Pick<ThreadSubagentsOverview, "threadIds">;
+  readonly shells: ReadonlyArray<OrchestrationV2ThreadShell>;
+  readonly older: OlderSubagents;
+}): number {
+  const { count, next, reads } = input.older;
+  if (next === undefined) return 0;
+  const known = new Set(input.overview.threadIds);
+  const readUpTo = Date.parse(next.updatedAt);
+  for (const shell of input.shells) {
+    // The family's count came before a subagent started since.
+    if (dateTimeMillis(shell.createdAt) > readUpTo) known.delete(shell.id);
+    else known.add(shell.id);
+  }
+  for (const page of reads ?? []) for (const thread of page.threads) known.delete(thread.id);
+  return Math.max(0, count - known.size);
 }
 
 interface OverviewTreeNode {
@@ -1069,6 +1080,7 @@ export function deriveThreadSubagentsOverview(input: {
     for (const row of descendants) countRow(row);
   }
 
+  visited.delete(input.currentThreadId);
   return {
     rows,
     workflowMemberDescendants,
@@ -1076,5 +1088,6 @@ export function deriveThreadSubagentsOverview(input: {
     totalCount,
     liveCount,
     settledCount,
+    threadIds: visited,
   };
 }

@@ -115,16 +115,24 @@ export function useThreadHasSubagents(threadRef: ScopedThreadRef | null): boolea
       : environmentThreadShells.quietThreadShellAtom(threadRef),
     selectHasRunningSubagents,
   );
+  const hasOlder = useAtomValue(threadFamilies.hasOlderSubagentsAtom(threadRef));
   return useMemo(() => {
     if (threadRef === null) return false;
-    if (hasRunningSubagent) return true;
+    if (hasRunningSubagent || hasOlder) return true;
     return hasAnyThreadSubagents({
       currentThreadId: threadRef.threadId,
       projection: subagentsSource,
       shells: descendantShells,
       excludedChildIds,
     });
-  }, [descendantShells, excludedChildIds, hasRunningSubagent, subagentsSource, threadRef]);
+  }, [
+    descendantShells,
+    excludedChildIds,
+    hasOlder,
+    hasRunningSubagent,
+    subagentsSource,
+    threadRef,
+  ]);
 }
 
 /**
@@ -580,7 +588,7 @@ export function ThreadAgentsScreen(props?: { readonly inspector?: ThreadAgentsIn
       {/* A thread keeps every agent it ever started. Each top-level agent is a List cell of its
         own, so only the ones on screen are mounted; a card's cells join into one card. */}
       <ScrollPage lazy paddingHorizontal={20} paddingTop={8} paddingBottom={24}>
-        {sections.length === 0 ? (
+        {sections.length === 0 && older.count === 0 ? (
           <Text
             key="empty"
             fontSize={14}
@@ -639,7 +647,8 @@ export function ThreadAgentsScreen(props?: { readonly inspector?: ThreadAgentsIn
         )}
         {older.count === 0 ? null : (
           <ForgeListMoreRow
-            key={`more:${older.count}`}
+            // A new key reads the next page, so a page that added no rows waits for a tap.
+            key={`more:${overview.rows.length}`}
             loading={older.status === "pending"}
             error={older.status === "failed" ? m(msg("Could not load this list")) : null}
             onLoadMore={loadOlder}

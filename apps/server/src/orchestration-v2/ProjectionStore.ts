@@ -15963,10 +15963,13 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         readonly updated_at: string;
         readonly parent_id: ThreadId | null;
         readonly is_subagent: number;
+        readonly is_older: number | null;
       }>`
         SELECT t.thread_id, t.updated_at,
           ${indexedField("$.lineage.parentThreadId")} AS parent_id,
-          ${indexedField("$.lineage.relationshipToParent")} IS 'subagent' AS is_subagent
+          ${indexedField("$.lineage.relationshipToParent")} IS 'subagent' AS is_subagent,
+          (t.updated_at, t.thread_id)
+            < (${before?.updatedAt ?? null}, ${before?.threadId ?? null}) AS is_older
         FROM orchestration_v2_projection_threads t
           INDEXED BY orchestration_v2_projection_threads_active_shell_idx
         WHERE t.deleted_at IS NULL AND t.archived_at IS NULL
@@ -15989,13 +15992,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       }
       const subagents = members.filter((member) => descendants.has(member.thread_id));
       const start =
-        before === undefined
-          ? 0
-          : subagents.findIndex(
-              (member) =>
-                member.updated_at < before.updatedAt ||
-                (member.updated_at === before.updatedAt && member.thread_id < before.threadId),
-            );
+        before === undefined ? 0 : subagents.findIndex((member) => member.is_older === 1);
       const page = start === -1 ? [] : subagents.slice(start, start + limit);
       // A client reaches a subagent from its parent, so each row comes with its ancestors.
       const withAncestors = (rows: ReadonlyArray<{ readonly thread_id: ThreadId }>) => {

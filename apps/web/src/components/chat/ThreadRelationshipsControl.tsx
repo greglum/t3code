@@ -34,7 +34,6 @@ import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import {
   canStopNativeSubagent,
   isProviderNativeSubagentThread,
-  THREAD_FAMILY_REQUEST_LIMIT,
   type OrchestrationV2DelegatedFrom,
   type OrchestrationV2RemoteTaskChild,
   type OrchestrationV2Subagent,
@@ -76,7 +75,6 @@ import {
   useHiddenThreadKeys,
   useAnyEnvironmentHiding,
   useExcludedSubagentIds,
-  useHasOlderSubagents,
   useThreadHasSubagents,
 } from "../../state/entities";
 import {
@@ -572,7 +570,7 @@ export const ThreadRelationshipsPanel = memo(function ThreadRelationshipsPanel(p
   const relationshipShells = useThreadRelationshipShells(ref);
   const threadHasSubagents = useThreadHasSubagents(ref);
   const excludedChildIds = useExcludedSubagentIds(ref);
-  const hasOlderSubagents = useHasOlderSubagents(ref);
+  const hasOlderSubagents = useAtomValue(threadFamilies.hasOlderSubagentsAtom(ref));
   const hiddenKeys = useHiddenThreadKeys();
   const hidingAnywhere = useAnyEnvironmentHiding();
   const allProjects = useProjects();
@@ -766,31 +764,6 @@ export const ThreadRelationshipsPanel = memo(function ThreadRelationshipsPanel(p
     if (edge.kind !== "subagent" || isParent) return "related";
     return isFinishedAgentStatus(edge.status) ? "previous" : "active";
   });
-  // Idle children are omitted from the shell. Read the omitted ones once their rows are visible
-  // (typically when Previous agents is expanded).
-  // Rows past the limit show what the thread's own record says.
-  const omittedChildIds = [...active, ...(previousExpanded ? previous : [])]
-    .flatMap(({ threadId, edge }) =>
-      edge.kind === "subagent" &&
-      !isParentThreadRelationship(edge, props.threadId) &&
-      subagentsByThreadId.get(threadId)?.origin === "app_owned" &&
-      !liveShellIds.has(threadId)
-        ? [threadId]
-        : [],
-    )
-    .slice(0, THREAD_FAMILY_REQUEST_LIMIT)
-    .toSorted();
-  const family = useEnvironmentQuery(
-    props.showLineage && omittedChildIds.length > 0
-      ? orchestrationEnvironment.threadFamily({
-          environmentId: props.environmentId,
-          input: { threadId: props.threadId, threadIds: omittedChildIds },
-        })
-      : null,
-  );
-  const familyShellById = new Map(
-    (family.data?.threads ?? []).map((thread) => [thread.id, thread]),
-  );
   const reopened = useReopenedRemoteTasks(ref);
   // Each follow-up sent to a linked thread is its own task; the thread gets one row, like local ones.
   const remoteByChild = new Map<string, RemoteSubagent>();
@@ -977,11 +950,7 @@ export const ThreadRelationshipsPanel = memo(function ThreadRelationshipsPanel(p
 
   const renderRelationshipRow = ({ threadId, edge }: ThreadRelationshipWalkRow) => {
     const node = graph.nodes.get(threadId);
-    // The family read is fresher than an archived snapshot's copy of an omitted child.
-    const childThread =
-      (liveShellIds.has(threadId) ? node?.thread : familyShellById.get(threadId)) ??
-      node?.thread ??
-      null;
+    const childThread = node?.thread ?? null;
     const isSubagent = edge.kind === "subagent";
     const isMergeTarget = threadId === mergeTargetThreadId;
     const isParent = isParentThreadRelationship(edge, props.threadId);

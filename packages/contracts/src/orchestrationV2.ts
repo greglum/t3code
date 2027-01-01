@@ -4889,7 +4889,8 @@ export type OrchestrationV2GetThreadFamilyInput = typeof OrchestrationV2GetThrea
 /**
  * The active threads that share the requested thread's `lineage.rootThreadId`: the root, its
  * forks, and their whole subagent trees, in any run state. An unknown thread has an empty family;
- * a deleted one still names its root. Only a family without `olderSubagents` is complete.
+ * a deleted one still names its root. A `subagentLimit` page is complete only for the thread's own
+ * subagents, once `olderSubagents` is absent; it can still leave out forks and their subagents.
  */
 export const OrchestrationV2ThreadFamily = withCompactShellWire(
   Schema.Struct({
